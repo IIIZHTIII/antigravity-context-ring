@@ -1,0 +1,71 @@
+# Context Ring
+
+> [简体中文 README](README.md) · Zero-dependency native plugin for **Google Antigravity** (prebuilt bundles + full TypeScript / React source)
+
+A minimalist DeepSeek-Harness-inspired context-window gauge side panel paired with a **0-token threshold reminder hook** for Google Antigravity. Track real conversation token usage, hard model limits, breakdown, and growth curve before context degradation hits.
+
+## Features
+
+- **Live Context Gauge**: Tracks active Antigravity session token usage against model hard context limits in real time.
+- **Breakdown & Trend Curve**: Visualizes token composition, per-turn growth rate, and estimated remaining turns.
+- **Zero-Token Reminder Hook**: Runs locally on `PostInvocation` to notify you when thresholds are crossed without injecting anything into the LLM prompt.
+- **Customizable Thresholds & Themes**: Configure warning/critical percentages and light/dark appearance with quick `/compact` actions.
+
+## Requirements
+
+- **Google Antigravity** Desktop (2.0+)
+- **Node.js ≥ 22.5** (Node 24 LTS recommended)
+
+## Quick Install (Prebuilt, No Compilation Required)
+
+### Option 1: One-Line Installer (Recommended)
+
+**Windows (PowerShell)**
+```powershell
+irm https://raw.githubusercontent.com/IIIZHTIII/context-ring/main/scripts/install.ps1 | iex
+```
+
+**macOS / Linux**
+```bash
+curl -fsSL https://raw.githubusercontent.com/IIIZHTIII/context-ring/main/scripts/install.sh | bash
+```
+
+### Option 2: Download Release ZIP
+
+1. Download `context-ring-plugin.zip` from [Latest Release](https://github.com/IIIZHTIII/context-ring/releases/latest) and extract it.
+2. On Windows, double-click **`一键安装_Windows.bat`** (or run `./install.ps1`). On macOS / Linux, run `bash ./install.sh`.
+3. Alternatively, copy the extracted `context-ring/` folder into `~/.gemini/config/plugins/context-ring`.
+
+### Option 3: Direct Git Clone (Prebuilt bundles are included at repo root)
+
+```bash
+git clone https://github.com/IIIZHTIII/context-ring.git ~/.gemini/config/plugins/context-ring
+```
+
+Open or restart Antigravity, ensure the plugin is enabled under **Plugins / Customizations**, and launch it from the **side pane `+` button**, the **sidebar**, or by typing `/context-ring`.
+
+## Build from Source
+
+```bash
+git clone https://github.com/IIIZHTIII/context-ring.git
+cd context-ring
+npm install
+npm run typecheck
+npm run build      # Rebuilds and syncs ui/app.html and server/index.mjs / hooks/context_hook.mjs
+npm run verify     # Runs self-contained MCP smoke tests in a temporary directory
+npm run deploy     # Deploys clean runtime files to ~/.gemini/config/plugins/context-ring
+```
+
+## Privacy & Local Storage
+
+- All data stays locally under `~/.gemini/antigravity/plugin_data/`. Nothing is sent to external servers.
+- The hook only reads local Antigravity transcript token metadata and never mutates conversation logs.
+
+## Companion Antigravity Plugins
+
+- **[Memory Atlas](https://github.com/IIIZHTIII/memory-atlas)**: Local SQLite long-term memory with 3D Neural Brain & 2D Knowledge Graph
+- **[Usage Pulse](https://github.com/IIIZHTIII/usage-pulse)**: GitHub-style monthly token usage heatmap & model breakdown
+
+## License
+
+[MIT](LICENSE) © 2026 IIIZHTIII

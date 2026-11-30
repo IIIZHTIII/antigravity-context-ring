@@ -1,0 +1,11 @@
+{
+  "name": "context-ring",
+  "displayName": "Context Ring 上下文圆环",
+  "version": "1.0.0",
+  "description": "仿 DeepSeek Harness 极简上下文水位圆环侧边栏 + 0-Token 过线自动提醒钩子，实时读取 Antigravity 真实窗口 Token、按模型硬上限预警并支持一键 /compact-new 无损交棒。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开上下文圆环，看看当前窗口还剩多少空间",
+    "查一下我当前对话的上下文水位，需不需要压缩"
+  ]
+}

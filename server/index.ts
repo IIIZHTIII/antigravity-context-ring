@@ -1,0 +1,233 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+import {
+  buildContextPayload,
+  getDefaultDataDir,
+  savePrefs,
+} from '../shared/analyzer.js';
+import { fmtCompactTokens } from '../shared/models.js';
+import type { ContextPrefs, HookMode, ThemePref } from '../shared/types.js';
+
+const APP_URI = 'ui://context-ring/app.html';
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function parseArgs(argv: string[]): { dataDir: string; htmlPath: string } {
+  let dataDir = getDefaultDataDir();
+  let htmlPath =
+    process.env.CONTEXT_RING_HTML ||
+    path.resolve(__dirname, '..', 'ui', 'app.html');
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--data-dir=')) dataDir = a.slice('--data-dir='.length);
+    else if (a === '--data-dir' && argv[i + 1]) dataDir = argv[++i];
+    else if (a.startsWith('--html=')) htmlPath = a.slice('--html='.length);
+    else if (a === '--html' && argv[i + 1]) htmlPath = argv[++i];
+  }
+  return { dataDir, htmlPath };
+}
+
+const { dataDir, htmlPath } = parseArgs(process.argv.slice(2));
+
+function loadAppHtml(): string {
+  const candidates = [
+    htmlPath,
+    path.resolve(__dirname, '..', 'ui', 'index.html'),
+    path.resolve(__dirname, '..', 'dist', 'ui', 'index.html'),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return fs.readFileSync(p, 'utf-8');
+  }
+  return '<!doctype html><html><body><h2>Context Ring UI missing</h2></body></html>';
+}
+
+const server = new Server(
+  { name: 'context-ring', version: '1.0.0' },
+  { capabilities: { tools: {}, resources: {} } }
+);
+
+const TOOLS = [
+  {
+    name: 'open_context_ring',
+    title: '上下文圆环',
+    description:
+      '打开极简 DeepSeek Harness 风格上下文水位圆环侧边栏，实时查看当前窗口真实 Token 占用、模型硬上限比例、构成拆解、增长趋势与一键压缩入口。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: '可选：指定查看的会话 ID；省略时自动锁定当前最新活跃会话',
+        },
+      },
+    },
+    _meta: {
+      ui: {
+        resourceUri: APP_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: '上下文圆环' },
+          { type: 'global', title: '上下文圆环' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'context_status',
+    title: '查询当前上下文水位',
+    description:
+      '读取当前（或指定）Antigravity 对话的真实上下文 Token 占用、模型硬上限百分比、剩余空间、历史压缩次数及压缩建议。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: '可选：指定会话 ID；默认自动检测当前最新活跃会话',
+        },
+      },
+    },
+  },
+  {
+    name: 'app_get_context',
+    description: 'App-only: poll live context window snapshot and recent sessions list.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_save_prefs',
+    description: 'App-only: save thresholds, hook reminder mode, theme, and model hard-limit overrides.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        warnPct: { type: 'number' },
+        criticalPct: { type: 'number' },
+        hookMode: { type: 'string', enum: ['threshold', 'always_compact', 'off'] },
+        theme: { type: 'string', enum: ['auto', 'light', 'dark'] },
+        modelLimitOverrides: {
+          type: 'object',
+          additionalProperties: { type: 'number' },
+        },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+];
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+
+server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+  resources: [
+    {
+      uri: APP_URI,
+      name: 'Context Ring UI',
+      description: 'Minimalist real-time context window radial ring & compaction panel',
+      mimeType: 'text/html;profile=mcp-app',
+      _meta: { ui: { prefersBorder: false } },
+    },
+  ],
+}));
+
+server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+  if (request.params.uri !== APP_URI) {
+    throw new Error(`Unknown resource: ${request.params.uri}`);
+  }
+  return {
+    contents: [
+      {
+        uri: APP_URI,
+        mimeType: 'text/html;profile=mcp-app',
+        text: loadAppHtml(),
+        _meta: { ui: { prefersBorder: false } },
+      },
+    ],
+  };
+});
+
+function formatTextSummary(payload: ReturnType<typeof buildContextPayload>): string {
+  const s = payload.active;
+  if (!s) return '当前未检测到活跃对话的上下文记录。';
+  const statusLabel =
+    s.level === 'critical' ? '临界预警' : s.level === 'warn' ? '建议压缩' : '状态充裕';
+  const eta =
+    s.estTurnsRemaining !== null ? `，按近期增速预计还可继续约 ${s.estTurnsRemaining} 轮` : '';
+  return [
+    `当前会话「${s.title}」上下文水位：${s.pct.toFixed(1)}%（${fmtCompactTokens(s.currentTokens)} / ${fmtCompactTokens(s.contextLimit)}，${statusLabel}）`,
+    `模型：${s.modelLabel}（${s.limitNote}）| 缓存命中：${s.cacheHitRate.toFixed(0)}% | 历史压缩：${s.checkpointsCount} 次${eta}`,
+    s.level !== 'safe'
+      ? '建议：可使用 `/compact` 原位压缩，或 `/compact-new` 无损落盘并开新对话接棒。'
+      : '提示：当前上下文空间充足，可点击侧边栏「上下文圆环」实时盯盘。',
+  ].join('\n');
+}
+
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const name = request.params.name;
+  const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+  const reqSessionId =
+    typeof args.sessionId === 'string' && args.sessionId.trim()
+      ? args.sessionId.trim()
+      : undefined;
+
+  if (name === 'open_context_ring' || name === 'app_get_context') {
+    const payload = buildContextPayload(dataDir, reqSessionId);
+    return {
+      content: [{ type: 'text', text: formatTextSummary(payload) }],
+      structuredContent: payload as unknown as Record<string, unknown>,
+    };
+  }
+
+  if (name === 'context_status') {
+    const payload = buildContextPayload(dataDir, reqSessionId);
+    return {
+      content: [{ type: 'text', text: formatTextSummary(payload) }],
+    };
+  }
+
+  if (name === 'app_save_prefs') {
+    const patch: Partial<ContextPrefs> = {};
+    if (typeof args.warnPct === 'number') patch.warnPct = args.warnPct;
+    if (typeof args.criticalPct === 'number') patch.criticalPct = args.criticalPct;
+    if (args.hookMode === 'threshold' || args.hookMode === 'always_compact' || args.hookMode === 'off') {
+      patch.hookMode = args.hookMode as HookMode;
+    }
+    if (args.theme === 'auto' || args.theme === 'light' || args.theme === 'dark') {
+      patch.theme = args.theme as ThemePref;
+    }
+    if (args.modelLimitOverrides && typeof args.modelLimitOverrides === 'object') {
+      patch.modelLimitOverrides = args.modelLimitOverrides as Record<string, number>;
+    }
+    const saved = savePrefs(dataDir, patch);
+    const payload = buildContextPayload(dataDir, reqSessionId);
+    return {
+      content: [{ type: 'text', text: 'Preferences saved.' }],
+      structuredContent: { ...payload, prefs: saved } as unknown as Record<string, unknown>,
+    };
+  }
+
+  throw new Error(`Unknown tool: ${name}`);
+});
+
+async function main(): Promise<void> {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  process.stderr.write(`[context-ring] fatal: ${err instanceof Error ? err.stack : String(err)}\n`);
+  process.exit(1);
+});
