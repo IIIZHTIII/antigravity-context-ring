@@ -124,7 +124,7 @@ async function main(): Promise<void> {
   const convId = input.conversationId || path.basename(path.resolve(tPath, '..', '..', '..'));
   const annDir = path.join(getDefaultAgyRoot(), 'annotations');
   const snap = analyzeTranscriptFile(tPath, convId, prefs, annDir);
-  if (!snap || snap.currentTokens <= 0) {
+  if (!snap || snap.currentTokens <= 0 || snap.archived) {
     process.stdout.write('{}\n');
     return;
   }

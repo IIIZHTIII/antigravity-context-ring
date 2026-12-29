@@ -61,7 +61,7 @@ async function main() {
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
     const tools = await rpc('tools/list');
-    assert.equal(tools.tools.length, 4, `Expected 4 tools, got ${tools.tools.length}`);
+    assert.equal(tools.tools.length, 5, `Expected 5 tools, got ${tools.tools.length}`);
 
     const resources = await rpc('resources/list');
     assert.ok(resources.resources.length >= 1, 'Expected at least 1 UI resource');

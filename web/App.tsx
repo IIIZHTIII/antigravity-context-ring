@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Archive,
   Check,
   ChevronDown,
+  ChevronRight,
   Copy,
+  Database,
+  Folder,
+  GitMerge,
   RefreshCw,
   Settings2,
   Sparkles,
@@ -19,6 +25,8 @@ import {
   type ContextPayload,
   type ContextPrefs,
   type HookMode,
+  type MultiCompactResult,
+  type SessionMeta,
   type ThemePref,
 } from '../shared/types';
 
@@ -59,6 +67,47 @@ function polarToCartesian(cx: number, cy: number, r: number, angleDeg: number) {
   return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
 }
 
+function resolveProjectLabel(s: { projectName?: string; projectHint?: string }): string {
+  const name = (s.projectName || '').trim();
+  if (name) return name;
+  const hint = (s.projectHint || '').trim();
+  if (hint && hint !== '通用会话') return hint.replace(' 工具链', '');
+  return '未归属项目';
+}
+
+function compactWorkspaceTail(ws?: string | null): string {
+  if (!ws) return '';
+  const norm = ws.replace(/\//g, '\\').replace(/\\+$/, '');
+  if (norm.length <= 24) return norm;
+  const parts = norm.split('\\').filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]}\\…\\${parts[parts.length - 1]}`;
+  }
+  return `…${norm.slice(-22)}`;
+}
+
+function isCompactedSessionTitle(title?: string | null): boolean {
+  if (!title) return false;
+  return /[（(][^）)]*已(?:合流)?归档[）)]\s*$/.test(title.trim());
+}
+
+function isHiddenInLiveSwitcher(s: { archived?: boolean; title?: string }): boolean {
+  return Boolean(s.archived) || isCompactedSessionTitle(s.title);
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+}
+
 export const App: React.FC = () => {
   const [payload, setPayload] = useState<ContextPayload | null>(null);
   const [hostTheme, setHostTheme] = useState<'light' | 'dark'>('light');
@@ -72,12 +121,31 @@ export const App: React.FC = () => {
   const [sentCompactNew, setSentCompactNew] = useState(false);
   const [hoverTrendIdx, setHoverTrendIdx] = useState<number | null>(null);
 
+  // Multi-session compaction & Memory Atlas linkage state
+  const [multiOpen, setMultiOpen] = useState(false);
+  const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
+  const [projectFilter, setProjectFilter] = useState<string>('ALL');
+  const [showArchived, setShowArchived] = useState(false);
+  const [showSideChats, setShowSideChats] = useState(false);
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [multiTopic, setMultiTopic] = useState('');
+  const [syncMemoryAtlas, setSyncMemoryAtlas] = useState(true);
+  const [archiveSources, setArchiveSources] = useState(true);
+  const [multiBusy, setMultiBusy] = useState(false);
+  const [multiFeedback, setMultiFeedback] = useState<string | null>(null);
+  const [lastCopiedPrompt, setLastCopiedPrompt] = useState<string | null>(null);
+  const [reCopied, setReCopied] = useState(false);
+
   const bridgeRef = useRef<ContextRingBridge | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef<string | null>(null);
+  const activeRef = useRef<ContextPayload['active']>(null);
+  const lastAutoFallbackRef = useRef<string | null>(null);
   pinnedRef.current = pinnedSessionId;
 
   const prefs: ContextPrefs = payload?.prefs ?? DEFAULT_PREFS;
+  const canServerLaunch = Boolean(payload?.canServerLaunch);
+  const canAutoExecute = canMessage || canServerLaunch;
   const effectiveTheme: 'light' | 'dark' =
     prefs.theme === 'auto' ? hostTheme : prefs.theme;
 
@@ -139,16 +207,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleCopyCompact = useCallback(async () => {
-    try {
-      await navigator.clipboard.writeText('/compact');
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = '/compact';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    }
+    await copyTextToClipboard('/compact');
     setCopiedCompact(true);
     window.setTimeout(() => setCopiedCompact(false), 2400);
   }, []);
@@ -161,14 +220,39 @@ export const App: React.FC = () => {
     }
     setConfirmCompactNew(false);
     if (!bridgeRef.current) return;
-    const ok = await bridgeRef.current.sendMessage(
-      '/compact-new 请把当前对话的核心结论与进度无损落盘为精简交接摘要，并在同项目开启轻量新对话接棒。'
-    );
-    if (ok) {
-      setSentCompactNew(true);
-      window.setTimeout(() => setSentCompactNew(false), 3500);
+
+    if (canMessage) {
+      const ok = await bridgeRef.current.sendMessage(
+        '/compact-new 请把当前对话的核心结论与进度无损落盘为精简交接摘要，并在同项目开启轻量新对话接棒。'
+      );
+      if (ok) {
+        setSentCompactNew(true);
+        window.setTimeout(() => setSentCompactNew(false), 3500);
+      }
+      return;
     }
-  }, [confirmCompactNew]);
+
+    if (canServerLaunch && activeRef.current) {
+      const res = await bridgeRef.current.callTool<MultiCompactResult>(
+        'app_prepare_multi_compact',
+        {
+          sessionIds: [activeRef.current.sessionId],
+          syncMemoryAtlas: true,
+          archiveSources: true,
+          autoLaunch: true,
+        }
+      );
+      if (res?.autoLaunched) {
+        setSentCompactNew(true);
+        window.setTimeout(() => setSentCompactNew(false), 3500);
+      } else if (res?.promptText) {
+        await copyTextToClipboard(res.promptText);
+        setLastCopiedPrompt(res.promptText);
+        setMultiOpen(true);
+        setMultiFeedback('后台直连未就绪，已复制单窗交棒指令 · 请切回对话 Ctrl+V 发送');
+      }
+    }
+  }, [confirmCompactNew, canMessage, canServerLaunch]);
 
   const cycleTheme = useCallback(() => {
     const order: ThemePref[] = ['auto', 'light', 'dark'];
@@ -176,8 +260,261 @@ export const App: React.FC = () => {
     void updatePrefs({ theme: next });
   }, [prefs.theme, updatePrefs]);
 
-  const active = payload?.active ?? null;
+  const rawActive = payload?.active ?? null;
   const sessions = payload?.sessions ?? [];
+
+  const dropdownSessions = useMemo(
+    () => sessions.filter((s) => !isHiddenInLiveSwitcher(s) && !s.isSideChat),
+    [sessions]
+  );
+
+  const active =
+    rawActive && isHiddenInLiveSwitcher(rawActive) ? null : rawActive;
+  activeRef.current = active;
+  const activeProjectName = active ? resolveProjectLabel(active) : '';
+
+  const sideChatCount = useMemo(
+    () =>
+      sessions.filter(
+        (s) => !isCompactedSessionTitle(s.title) && !s.archived && Boolean(s.isSideChat)
+      ).length,
+    [sessions]
+  );
+
+  const visibleSessionsPool = useMemo(
+    () =>
+      sessions.filter(
+        (s) =>
+          !isCompactedSessionTitle(s.title) &&
+          (showArchived ? true : !s.archived) &&
+          (showSideChats ? true : !s.isSideChat)
+      ),
+    [sessions, showArchived, showSideChats]
+  );
+
+  // Auto-unpin when a pinned session is archived or compacted via /compact-new
+  useEffect(() => {
+    if (
+      pinnedSessionId !== null &&
+      sessions.length > 0 &&
+      !dropdownSessions.some((s) => s.sessionId === pinnedSessionId)
+    ) {
+      setPinnedSessionId(null);
+      void fetchLatest(null, true);
+    }
+  }, [pinnedSessionId, sessions.length, dropdownSessions, fetchLatest]);
+
+  // Replace stale cached archived/compacted active snapshot with the latest active session
+  useEffect(() => {
+    if (
+      pinnedSessionId === null &&
+      rawActive &&
+      isHiddenInLiveSwitcher(rawActive) &&
+      dropdownSessions.length > 0
+    ) {
+      const targetId = dropdownSessions[0].sessionId;
+      const key = `${rawActive.sessionId}->${targetId}`;
+      if (lastAutoFallbackRef.current !== key) {
+        lastAutoFallbackRef.current = key;
+        void fetchLatest(targetId, true);
+      }
+    } else if (rawActive && !isHiddenInLiveSwitcher(rawActive)) {
+      lastAutoFallbackRef.current = null;
+    }
+  }, [pinnedSessionId, rawActive, dropdownSessions, fetchLatest]);
+
+  // Prune selected multi-compact sessions that are no longer in the visible pool
+  useEffect(() => {
+    if (sessions.length === 0 || selectedSessionIds.length === 0) return;
+    const validIds = new Set(visibleSessionsPool.map((s) => s.sessionId));
+    setSelectedSessionIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [sessions.length, visibleSessionsPool, selectedSessionIds.length]);
+
+  const allProjectGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      { name: string; workspaceRoot: string | null; latestMs: number; items: SessionMeta[] }
+    >();
+    for (const s of visibleSessionsPool) {
+      const pName = resolveProjectLabel(s);
+      const tMs = new Date(s.updatedAt).getTime() || 0;
+      const existing = map.get(pName);
+      if (existing) {
+        existing.items.push(s);
+        if (tMs > existing.latestMs) existing.latestMs = tMs;
+        if (!existing.workspaceRoot && s.workspaceRoot) existing.workspaceRoot = s.workspaceRoot;
+      } else {
+        map.set(pName, {
+          name: pName,
+          workspaceRoot: s.workspaceRoot ?? null,
+          latestMs: tMs,
+          items: [s],
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.name === activeProjectName && b.name !== activeProjectName) return -1;
+      if (b.name === activeProjectName && a.name !== activeProjectName) return 1;
+      if (a.name === '未归属项目' && b.name !== '未归属项目') return 1;
+      if (b.name === '未归属项目' && a.name !== '未归属项目') return -1;
+      return b.latestMs - a.latestMs;
+    });
+  }, [visibleSessionsPool, activeProjectName]);
+
+  const effectiveProjectFilter = useMemo(() => {
+    if (projectFilter === 'ALL') return 'ALL';
+    return allProjectGroups.some((g) => g.name === projectFilter) ? projectFilter : 'ALL';
+  }, [projectFilter, allProjectGroups]);
+
+  const displayedProjectGroups = useMemo(() => {
+    if (effectiveProjectFilter === 'ALL') return allProjectGroups;
+    return allProjectGroups.filter((g) => g.name === effectiveProjectFilter);
+  }, [allProjectGroups, effectiveProjectFilter]);
+
+  const filteredMultiSessions = useMemo(
+    () => displayedProjectGroups.flatMap((g) => g.items),
+    [displayedProjectGroups]
+  );
+
+  const selectedSessionsMeta = useMemo(() => {
+    const idSet = new Set(selectedSessionIds);
+    return sessions.filter((s) => idSet.has(s.sessionId));
+  }, [sessions, selectedSessionIds]);
+
+  const selectedDistinctProjects = useMemo(() => {
+    const names = new Set<string>();
+    for (const s of selectedSessionsMeta) {
+      names.add(resolveProjectLabel(s));
+    }
+    return Array.from(names);
+  }, [selectedSessionsMeta]);
+
+  const selectedTotalTokens = useMemo(
+    () => selectedSessionsMeta.reduce((sum, s) => sum + s.currentTokens, 0),
+    [selectedSessionsMeta]
+  );
+
+  const handleToggleMultiPanel = useCallback(() => {
+    setMultiOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        if (selectedSessionIds.length === 0 && active && !active.archived) {
+          setSelectedSessionIds([active.sessionId]);
+        }
+        // Collapse non-active project groups by default for a calm, uncluttered initial view
+        const initialCollapsed: Record<string, boolean> = {};
+        for (const g of allProjectGroups) {
+          if (g.name !== activeProjectName) {
+            initialCollapsed[g.name] = true;
+          }
+        }
+        setCollapsedProjects(initialCollapsed);
+      }
+      return next;
+    });
+  }, [selectedSessionIds.length, active, allProjectGroups, activeProjectName]);
+
+  const toggleSelectSession = useCallback((sid: string) => {
+    setSelectedSessionIds((prev) =>
+      prev.includes(sid) ? prev.filter((id) => id !== sid) : [...prev, sid]
+    );
+  }, []);
+
+  const toggleProjectCollapse = useCallback((projName: string) => {
+    setCollapsedProjects((prev) => ({ ...prev, [projName]: !prev[projName] }));
+  }, []);
+
+  const toggleSelectProjectGroup = useCallback((items: SessionMeta[]) => {
+    const groupIds = items.map((s) => s.sessionId);
+    setSelectedSessionIds((prev) => {
+      const prevSet = new Set(prev);
+      const allSelected = groupIds.length > 0 && groupIds.every((id) => prevSet.has(id));
+      if (allSelected) {
+        const dropSet = new Set(groupIds);
+        return prev.filter((id) => !dropSet.has(id));
+      }
+      return Array.from(new Set([...prev, ...groupIds]));
+    });
+  }, []);
+
+  const handleSelectVisibleAll = useCallback(() => {
+    const visibleIds = filteredMultiSessions.map((s) => s.sessionId);
+    setSelectedSessionIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+  }, [filteredMultiSessions]);
+
+  const handleRunMultiCompact = useCallback(async () => {
+    if (!bridgeRef.current || selectedSessionIds.length === 0 || multiBusy) return;
+    setMultiBusy(true);
+    setMultiFeedback(null);
+    setLastCopiedPrompt(null);
+    setReCopied(false);
+    try {
+      const shouldServerLaunch = !canMessage && canServerLaunch;
+      const res = await bridgeRef.current.callTool<MultiCompactResult>(
+        'app_prepare_multi_compact',
+        {
+          sessionIds: selectedSessionIds,
+          topicName: multiTopic.trim() || undefined,
+          syncMemoryAtlas,
+          archiveSources,
+          autoLaunch: shouldServerLaunch,
+        }
+      );
+      if (!res || !res.ok) {
+        setMultiFeedback('预筛失败，请刷新会话列表后重试');
+        return;
+      }
+
+      if (canMessage) {
+        const sent = await bridgeRef.current.sendMessage(res.promptText);
+        if (sent) {
+          setSelectedSessionIds([]);
+          setMultiFeedback(
+            `已提纯 ${res.sessionCount} 个会话（对齐星图 ${res.atlasMatchedCount} 节点），已发往当前对话执行`
+          );
+          window.setTimeout(() => {
+            setMultiFeedback(null);
+            setMultiOpen(false);
+          }, 3600);
+          return;
+        }
+      }
+
+      if (res.autoLaunched) {
+        void copyTextToClipboard(res.promptText);
+        setSelectedSessionIds([]);
+        setMultiFeedback(
+          `已在「${res.inferredProject}」后台自动启动合流（${res.sessionCount} 窗），完成后左侧栏将出现新精简主窗`
+        );
+        window.setTimeout(() => {
+          setMultiFeedback(null);
+          setMultiOpen(false);
+        }, 4800);
+        return;
+      }
+
+      // Clipboard fallback for Global View when host isolates ConversationService credentials
+      await copyTextToClipboard(res.promptText);
+      setLastCopiedPrompt(res.promptText);
+      setSelectedSessionIds([]);
+      setMultiFeedback(
+        `已复制 ${res.sessionCount} 窗合流指令（对齐星图 ${res.atlasMatchedCount} 节点）· 请切回任意对话 Ctrl+V 发送`
+      );
+    } finally {
+      setMultiBusy(false);
+    }
+  }, [
+    selectedSessionIds,
+    multiBusy,
+    multiTopic,
+    syncMemoryAtlas,
+    archiveSources,
+    canMessage,
+    canServerLaunch,
+  ]);
 
   const ringProgress = useMemo(() => {
     if (!active) return 0;
@@ -281,7 +618,7 @@ export const App: React.FC = () => {
                 {pinnedSessionId === null && <Check size={13} />}
               </button>
               <div className="cr-drop-divider" />
-              {sessions.map((s) => (
+              {dropdownSessions.map((s) => (
                 <button
                   key={s.sessionId}
                   className={`cr-drop-item ${pinnedSessionId === s.sessionId ? 'active' : ''}`}
@@ -294,7 +631,7 @@ export const App: React.FC = () => {
                   <div className="cr-drop-main">
                     <span className="cr-drop-name">{s.title}</span>
                     <span className="cr-drop-sub">
-                      {fmtCompactTokens(s.currentTokens)} / {fmtCompactTokens(s.contextLimit)} ·{' '}
+                      {resolveProjectLabel(s)} · {fmtCompactTokens(s.currentTokens)} / {fmtCompactTokens(s.contextLimit)} ·{' '}
                       {relativeTime(s.updatedAt)}
                     </span>
                   </div>
@@ -509,25 +846,334 @@ export const App: React.FC = () => {
 
             {/* Action Buttons */}
             <div className="cr-actions">
-              {canMessage && (
+              {canAutoExecute && (
                 <button
                   className={`cr-btn primary ${confirmCompactNew ? 'confirm' : ''} ${active.level !== 'safe' ? 'highlight' : ''}`}
                   onClick={() => void handleTriggerCompactNew()}
+                  title={
+                    canMessage
+                      ? '将当前单个对话提纯落盘并开启同项目新对话'
+                      : '后台自动提纯当前会话并开启同项目新对话'
+                  }
                 >
                   <Sparkles size={13} />
                   {sentCompactNew
-                    ? '已发送交棒指令'
+                    ? canMessage
+                      ? '已发交棒'
+                      : '已后台拉起'
                     : confirmCompactNew
-                      ? '再次点击确认无损交棒'
-                      : '一键 /compact-new'}
+                      ? '再点确认'
+                      : '单窗交棒'}
                 </button>
               )}
-              <button className="cr-btn secondary" onClick={() => void handleCopyCompact()}>
+              <button
+                className={`cr-btn secondary ${multiOpen ? 'active-outline' : ''}`}
+                onClick={handleToggleMultiPanel}
+                title="勾选多个对话按时间轴合流压缩，并与记忆星图对账去重"
+              >
+                <GitMerge size={13} />
+                多窗合流
+                {selectedSessionIds.length > 0 && multiOpen && (
+                  <span className="cr-btn-badge num">{selectedSessionIds.length}</span>
+                )}
+              </button>
+              <button
+                className="cr-btn secondary"
+                onClick={() => void handleCopyCompact()}
+                title="复制原生 /compact 原位折叠命令"
+              >
                 {copiedCompact ? <Check size={13} /> : <Copy size={13} />}
-                {copiedCompact ? '已复制 · 粘贴发送' : '复制 /compact'}
+                {copiedCompact ? '已复制' : '原位压缩'}
               </button>
             </div>
           </section>
+
+          {/* Collapsible Multi-Session Compact & Memory Atlas Linkage Drawer */}
+          {multiOpen && (
+            <section className="cr-card cr-multi-card">
+              <div className="cr-card-head">
+                <span className="cr-card-title">
+                  <GitMerge size={13} /> 多会话合流
+                </span>
+                <span className="cr-card-sub num">
+                  已选 {selectedSessionIds.length} 窗 · ~{fmtCompactTokens(selectedTotalTokens)}
+                </span>
+              </div>
+
+              <div className="cr-proj-tabs" role="tablist" aria-label="按项目筛选">
+                <button
+                  type="button"
+                  className={`cr-proj-tab ${effectiveProjectFilter === 'ALL' ? 'active' : ''}`}
+                  onClick={() => setProjectFilter('ALL')}
+                >
+                  全部<span className="cr-tab-cnt num">{visibleSessionsPool.length}</span>
+                </button>
+                {allProjectGroups.map((g) => (
+                  <button
+                    key={g.name}
+                    type="button"
+                    className={`cr-proj-tab ${effectiveProjectFilter === g.name ? 'active' : ''}`}
+                    onClick={() => setProjectFilter(g.name)}
+                    title={g.workspaceRoot ? `${g.name} · ${g.workspaceRoot}` : g.name}
+                  >
+                    {g.name}
+                    <span className="cr-tab-cnt num">{g.items.length}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="cr-multi-toolbar">
+                <div className="cr-multi-checks">
+                  <label className="cr-inline-check">
+                    <input
+                      type="checkbox"
+                      checked={showArchived}
+                      onChange={(e) => setShowArchived(e.target.checked)}
+                    />
+                    <span>显示已归档</span>
+                  </label>
+                  {sideChatCount > 0 && (
+                    <label
+                      className="cr-inline-check"
+                      title="包含从主对话划词引用分叉出的侧边追问，方便一并合流重要信息"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={showSideChats}
+                        onChange={(e) => setShowSideChats(e.target.checked)}
+                      />
+                      <span>
+                        含侧边追问 <span className="num">({sideChatCount})</span>
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                <div className="cr-multi-quick">
+                  <button type="button" className="cr-link-btn" onClick={handleSelectVisibleAll}>
+                    全选当前
+                  </button>
+                  <span className="cr-dot-sep">·</span>
+                  <button
+                    type="button"
+                    className="cr-link-btn muted"
+                    onClick={() => setSelectedSessionIds([])}
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+
+              <div className="cr-multi-list">
+                {displayedProjectGroups.length === 0 ? (
+                  <div className="cr-multi-empty">当前筛选条件下暂无可选会话</div>
+                ) : (
+                  displayedProjectGroups.map((group) => {
+                    const forceOpen = effectiveProjectFilter !== 'ALL';
+                    const isCollapsed = !forceOpen && Boolean(collapsedProjects[group.name]);
+                    const selectedInGroup = group.items.filter((s) =>
+                      selectedSessionIds.includes(s.sessionId)
+                    ).length;
+                    const allGroupSelected =
+                      group.items.length > 0 && selectedInGroup === group.items.length;
+
+                    return (
+                      <div key={group.name} className="cr-proj-group">
+                        <div
+                          className="cr-proj-header"
+                          onClick={() => !forceOpen && toggleProjectCollapse(group.name)}
+                          role="button"
+                          tabIndex={0}
+                          title={group.workspaceRoot ? `${group.name} (${group.workspaceRoot})` : group.name}
+                          onKeyDown={(e) => {
+                            if (!forceOpen && (e.key === 'Enter' || e.key === ' ')) {
+                              e.preventDefault();
+                              toggleProjectCollapse(group.name);
+                            }
+                          }}
+                        >
+                          <div className="cr-proj-head-left">
+                            {!forceOpen &&
+                              (isCollapsed ? (
+                                <ChevronRight size={13} className="cr-proj-chev" />
+                              ) : (
+                                <ChevronDown size={13} className="cr-proj-chev" />
+                              ))}
+                            <Folder size={12} className="cr-proj-icon" />
+                            <span className="cr-proj-name">{group.name}</span>
+                            <span
+                              className={`cr-proj-count num ${selectedInGroup > 0 ? 'has-sel' : ''}`}
+                            >
+                              {selectedInGroup > 0
+                                ? `${selectedInGroup}/${group.items.length}`
+                                : group.items.length}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className={`cr-proj-pick-btn ${allGroupSelected ? 'picked' : ''}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSelectProjectGroup(group.items);
+                            }}
+                          >
+                            {allGroupSelected ? '取消全选' : '选本组'}
+                          </button>
+                        </div>
+
+                        {!isCollapsed && (
+                          <div className="cr-proj-items">
+                            {group.items.map((s) => {
+                              const checked = selectedSessionIds.includes(s.sessionId);
+                              const isCurrent = s.sessionId === active.sessionId;
+                              return (
+                                <div
+                                  key={s.sessionId}
+                                  className={`cr-multi-item ${checked ? 'checked' : ''}`}
+                                  onClick={() => toggleSelectSession(s.sessionId)}
+                                  role="checkbox"
+                                  aria-checked={checked}
+                                  tabIndex={0}
+                                  onKeyDown={(e) => {
+                                    if (e.key === ' ' || e.key === 'Enter') {
+                                      e.preventDefault();
+                                      toggleSelectSession(s.sessionId);
+                                    }
+                                  }}
+                                >
+                                  <span className={`cr-check-box ${checked ? 'checked' : ''}`}>
+                                    {checked && <Check size={10} strokeWidth={3} />}
+                                  </span>
+                                  <div className="cr-multi-body">
+                                    <div className="cr-multi-title-row">
+                                      <span className="cr-multi-title" title={s.title}>
+                                        {s.title}
+                                      </span>
+                                      {isCurrent && <span className="cr-mini-tag current">当前</span>}
+                                      {s.isSideChat && <span className="cr-mini-tag side">侧边</span>}
+                                      {s.archived && <span className="cr-mini-tag archived">归档</span>}
+                                    </div>
+                                    <div className="cr-multi-meta num">
+                                      <span>{s.turns ?? 1} 轮</span>
+                                      <span>·</span>
+                                      <span>{relativeTime(s.updatedAt)}</span>
+                                    </div>
+                                  </div>
+                                  <div className="cr-multi-right num">
+                                    <span className="cr-multi-tok">
+                                      {fmtCompactTokens(s.currentTokens)}
+                                    </span>
+                                    <span className={`cr-multi-pct level-${s.level}`}>
+                                      {Math.round(s.ratio * 100)}%
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {selectedDistinctProjects.length >= 2 && (
+                <div className="cr-cross-warn">
+                  <AlertTriangle size={12} className="cr-cross-warn-icon" />
+                  <span>
+                    已跨选 {selectedDistinctProjects.length} 个项目（
+                    {selectedDistinctProjects.join('、')}），建议按单项目合流防串味
+                  </span>
+                </div>
+              )}
+
+              <input
+                type="text"
+                className="cr-topic-input"
+                value={multiTopic}
+                onChange={(e) => setMultiTopic(e.target.value)}
+                placeholder="合流主题简称（留空自动提取，如：超图消融实验）"
+              />
+
+              <div className="cr-multi-opts">
+                <label
+                  className="cr-opt-check"
+                  title="自动读取记忆星图同项目节点对账，合并近义结论并归档过时旧方案"
+                >
+                  <input
+                    type="checkbox"
+                    checked={syncMemoryAtlas}
+                    onChange={(e) => setSyncMemoryAtlas(e.target.checked)}
+                  />
+                  <Database size={11} />
+                  <span>联动记忆星图去重</span>
+                </label>
+                <label
+                  className="cr-opt-check"
+                  title="新主窗创建完成后，将所选源会话批量标为 archived 隐藏（保留底稿不删除）"
+                >
+                  <input
+                    type="checkbox"
+                    checked={archiveSources}
+                    onChange={(e) => setArchiveSources(e.target.checked)}
+                  />
+                  <Archive size={11} />
+                  <span>合流后归档源会话</span>
+                </label>
+              </div>
+
+              {!canAutoExecute && (
+                <div className="cr-surface-note">
+                  全局独立页无绑定对话，点击将生成预筛包并复制指令；从对话右上角「+ → 上下文圆环」打开可一键自动合流
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="cr-btn primary cr-multi-submit"
+                disabled={selectedSessionIds.length === 0 || multiBusy}
+                onClick={() => void handleRunMultiCompact()}
+              >
+                {canAutoExecute ? <Sparkles size={13} /> : <Copy size={13} />}
+                {multiBusy
+                  ? '正在预筛日志并对齐星图…'
+                  : selectedSessionIds.length === 0
+                    ? '请先勾选会话'
+                    : canAutoExecute
+                      ? selectedSessionIds.length === 1
+                        ? canMessage
+                          ? '提纯 1 个会话并开新窗'
+                          : '后台自动提纯 1 个会话'
+                        : canMessage
+                          ? `自动合流 ${selectedSessionIds.length} 个会话`
+                          : `后台自动合流 ${selectedSessionIds.length} 个会话`
+                      : selectedSessionIds.length === 1
+                        ? '生成 1 窗提纯包并复制指令'
+                        : `生成 ${selectedSessionIds.length} 窗合流包并复制指令`}
+              </button>
+
+              {multiFeedback && (
+                <div className="cr-multi-feedback">
+                  <span>{multiFeedback}</span>
+                  {lastCopiedPrompt && (
+                    <button
+                      type="button"
+                      className="cr-re-copy-btn"
+                      onClick={() => {
+                        void copyTextToClipboard(lastCopiedPrompt).then(() => {
+                          setReCopied(true);
+                          window.setTimeout(() => setReCopied(false), 2000);
+                        });
+                      }}
+                    >
+                      {reCopied ? '已复制' : '再次复制'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
 
           {/* 4-Tile Key Metrics */}
           <section className="cr-metrics">

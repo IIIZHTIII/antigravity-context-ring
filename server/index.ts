@@ -14,12 +14,73 @@ import {
   getDefaultDataDir,
   savePrefs,
 } from '../shared/analyzer.js';
+import { prepareMultiCompactBundle } from '../shared/multi_compact.js';
 import { fmtCompactTokens } from '../shared/models.js';
-import type { ContextPrefs, HookMode, ThemePref } from '../shared/types.js';
+import type { ContextPrefs, HookMode, MultiCompactResult, ThemePref } from '../shared/types.js';
 
 const APP_URI = 'ui://context-ring/app.html';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function getLsCredentials(): { ok: boolean; lsAddress: string; csrfToken: string } {
+  const lsAddress = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrfToken = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  return { ok: Boolean(lsAddress && csrfToken), lsAddress, csrfToken };
+}
+
+async function launchMergeWorkerViaLs(
+  result: MultiCompactResult
+): Promise<{ ok: boolean; conversationId?: string; title?: string; error?: string }> {
+  const creds = getLsCredentials();
+  if (!creds.ok) {
+    return {
+      ok: false,
+      error: 'MCP 服务端进程未注入 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN',
+    };
+  }
+
+  const workerPrompt = `${result.promptText}\n\n[AUTO_MERGE_WORKER] 本会话由「上下文圆环」全局页通过 ConversationService 自动拉起：请在完成交接摘要落盘、记忆星图对账、创建 1 个干净的同项目接棒新主窗并批量归档源会话后，在 Step 3 末尾将本执行器会话自身（$env:ANTIGRAVITY_CONVERSATION_ID）也调用 UpdateConversation 设为 archived=true，使左侧栏仅保留新建的精简接棒主窗。`;
+  const title = `${result.suggestedTopic}（自动合流执行中）`;
+  const body: Record<string, unknown> = {
+    title,
+    model: 'pro',
+    tags: ['compact-new-worker'],
+    prompt: [{ text: workerPrompt }],
+  };
+  if (result.inferredProjectId) {
+    body.projectId = result.inferredProjectId;
+  }
+
+  try {
+    const res = await fetch(
+      `http://${creds.lsAddress}/product.v1.ConversationService/CreateConversation`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': creds.csrfToken,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as { conversation?: { id?: string } };
+    const conversationId = data?.conversation?.id ? String(data.conversation.id) : '';
+    if (!conversationId) {
+      return { ok: false, error: 'CreateConversation 响应缺少 conversation.id' };
+    }
+    return { ok: true, conversationId, title };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 
 function parseArgs(argv: string[]): { dataDir: string; htmlPath: string } {
   let dataDir = getDefaultDataDir();
@@ -127,6 +188,26 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'app_prepare_multi_compact',
+    description:
+      'App-only: pre-extract selected sessions chronologically, cross-check Memory Atlas entities, and generate a lossless multi-session compact bundle.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionIds: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        topicName: { type: 'string' },
+        syncMemoryAtlas: { type: 'boolean' },
+        archiveSources: { type: 'boolean' },
+        autoLaunch: { type: 'boolean' },
+      },
+      required: ['sessionIds'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
@@ -166,11 +247,17 @@ function formatTextSummary(payload: ReturnType<typeof buildContextPayload>): str
     s.level === 'critical' ? '临界预警' : s.level === 'warn' ? '建议压缩' : '状态充裕';
   const eta =
     s.estTurnsRemaining !== null ? `，按近期增速预计还可继续约 ${s.estTurnsRemaining} 轮` : '';
+  const serverLaunchLine = `全局直连拉起：${
+    getLsCredentials().ok
+      ? '已就绪 (ConversationService)'
+      : '受宿主隔离（全局独立页自动切换为复制指令模式；对话侧边栏 + 打开可一键直跑）'
+  }`;
   return [
     `当前会话「${s.title}」上下文水位：${s.pct.toFixed(1)}%（${fmtCompactTokens(s.currentTokens)} / ${fmtCompactTokens(s.contextLimit)}，${statusLabel}）`,
     `模型：${s.modelLabel}（${s.limitNote}）| 缓存命中：${s.cacheHitRate.toFixed(0)}% | 历史压缩：${s.checkpointsCount} 次${eta}`,
+    serverLaunchLine,
     s.level !== 'safe'
-      ? '建议：可使用 `/compact` 原位压缩，或 `/compact-new` 无损落盘并开新对话接棒。'
+      ? '建议：可使用 `/compact` 原位压缩，或 `/compact-new` 无损交接新对话。'
       : '提示：当前上下文空间充足，可点击侧边栏「上下文圆环」实时盯盘。',
   ].join('\n');
 }
@@ -184,7 +271,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       : undefined;
 
   if (name === 'open_context_ring' || name === 'app_get_context') {
-    const payload = buildContextPayload(dataDir, reqSessionId);
+    const payload = {
+      ...buildContextPayload(dataDir, reqSessionId),
+      canServerLaunch: getLsCredentials().ok,
+    };
     return {
       content: [{ type: 'text', text: formatTextSummary(payload) }],
       structuredContent: payload as unknown as Record<string, unknown>,
@@ -192,7 +282,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   if (name === 'context_status') {
-    const payload = buildContextPayload(dataDir, reqSessionId);
+    const payload = {
+      ...buildContextPayload(dataDir, reqSessionId),
+      canServerLaunch: getLsCredentials().ok,
+    };
     return {
       content: [{ type: 'text', text: formatTextSummary(payload) }],
     };
@@ -212,10 +305,40 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       patch.modelLimitOverrides = args.modelLimitOverrides as Record<string, number>;
     }
     const saved = savePrefs(dataDir, patch);
-    const payload = buildContextPayload(dataDir, reqSessionId);
+    const payload = {
+      ...buildContextPayload(dataDir, reqSessionId),
+      canServerLaunch: getLsCredentials().ok,
+    };
     return {
       content: [{ type: 'text', text: 'Preferences saved.' }],
       structuredContent: { ...payload, prefs: saved } as unknown as Record<string, unknown>,
+    };
+  }
+
+  if (name === 'app_prepare_multi_compact') {
+    const rawIds = Array.isArray(args.sessionIds) ? args.sessionIds.map(String) : [];
+    const topicName = typeof args.topicName === 'string' ? args.topicName : undefined;
+    const syncMemoryAtlas = args.syncMemoryAtlas !== false;
+    const archiveSources = args.archiveSources !== false;
+    const autoLaunch = args.autoLaunch === true;
+
+    const result = await prepareMultiCompactBundle({
+      dataDir,
+      sessionIds: rawIds,
+      topicName,
+      syncMemoryAtlas,
+      archiveSources,
+    });
+    if (autoLaunch) {
+      const launch = await launchMergeWorkerViaLs(result);
+      result.autoLaunched = launch.ok;
+      result.launchedConversationId = launch.conversationId ?? null;
+      result.launchedTitle = launch.title ?? null;
+      result.autoLaunchError = launch.error ?? null;
+    }
+    return {
+      content: [{ type: 'text', text: result.promptText }],
+      structuredContent: result as unknown as Record<string, unknown>,
     };
   }
 

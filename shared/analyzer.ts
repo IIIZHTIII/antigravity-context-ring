@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { formatModelName, resolveModelContextLimit } from './models.js';
+import { loadConversationCatalog, type CatalogEntry } from './project_catalog.js';
 import {
   DEFAULT_PREFS,
   type CompositionBreakdown,
@@ -15,7 +16,7 @@ import {
 } from './types.js';
 
 export function getDefaultAgyRoot(): string {
-  return path.join(os.homedir(), '.gemini', 'antigravity');
+  return process.env.ANTIGRAVITY_ROOT || path.join(os.homedir(), '.gemini', 'antigravity');
 }
 
 export function getDefaultDataDir(): string {
@@ -89,15 +90,21 @@ function clampPct(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
+export interface PbtxtMeta {
+  title: string | null;
+  archived: boolean;
+}
+
 /**
- * Decode UTF-8 title (including octal escapes like \346\241\206) from .pbtxt annotation file.
+ * Decode UTF-8 title (including octal escapes like \346\241\206) and archived status from .pbtxt annotation file.
  */
-export function decodePbtxtTitle(pbtxtPath: string): string | null {
+export function decodePbtxtMeta(pbtxtPath: string): PbtxtMeta {
   try {
-    if (!fs.existsSync(pbtxtPath)) return null;
+    if (!fs.existsSync(pbtxtPath)) return { title: null, archived: false };
     const raw = fs.readFileSync(pbtxtPath, 'utf-8');
+    const archived = /\barchived\s*:\s*true\b/.test(raw);
     const m = raw.match(/\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/);
-    if (!m) return null;
+    if (!m) return { title: null, archived };
     const escaped = m[1];
     const bytes: number[] = [];
     for (let i = 0; i < escaped.length; ) {
@@ -120,10 +127,65 @@ export function decodePbtxtTitle(pbtxtPath: string): string | null {
       }
     }
     const decoded = Buffer.from(bytes).toString('utf-8').trim();
-    return decoded || null;
+    return { title: decoded || null, archived };
   } catch {
-    return null;
+    return { title: null, archived: false };
   }
+}
+
+export function decodePbtxtTitle(pbtxtPath: string): string | null {
+  return decodePbtxtMeta(pbtxtPath).title;
+}
+
+export function isCompactedTitle(title: string | null | undefined): boolean {
+  if (!title) return false;
+  return /[（(][^）)]*已(?:合流)?归档[）)]\s*$/.test(title.trim());
+}
+
+function cleanFallbackTitle(content: string): string | null {
+  const stripped = content
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, ' ')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return null;
+  if (/@\[Quote\]/i.test(stripped)) {
+    const rest = stripped.replace(/@\[Quote\]/gi, '').replace(/\s+/g, ' ').trim();
+    const label = rest ? `引用 · ${rest}` : '引用追问';
+    return label.slice(0, 36);
+  }
+  return stripped.length >= 2 ? stripped.slice(0, 36) : null;
+}
+
+export function inferProjectAndWorkspace(sampleText: string, title = ''): {
+  projectHint: string;
+  workspaceRoot: string | null;
+} {
+  let workspaceRoot: string | null = null;
+  const rootJsonMatch = sampleText.match(/"path"\s*:\s*"([A-Za-z]:\\\\[^"]+)"/);
+  if (rootJsonMatch) {
+    workspaceRoot = rootJsonMatch[1].replace(/\\\\/g, '\\');
+  } else {
+    const openedMatch = sampleText.match(/openedProjectRoots=\["([A-Za-z]:\\\\[^"]+)"/);
+    if (openedMatch) {
+      workspaceRoot = openedMatch[1].replace(/\\\\/g, '\\');
+    } else {
+      const posixMatch = sampleText.match(/"path"\s*:\s*"(\/[^"]+)"/);
+      if (posixMatch) workspaceRoot = posixMatch[1];
+    }
+  }
+  if (workspaceRoot) {
+    const base = path.basename(path.normalize(workspaceRoot)).trim();
+    if (base && !/^[A-Za-z]:?$/.test(base)) {
+      return { projectHint: base, workspaceRoot };
+    }
+  }
+  if (/antigravity|context-ring|memory-atlas|compact-new/i.test(title)) {
+    return { projectHint: 'Antigravity', workspaceRoot };
+  }
+  return { projectHint: '通用会话', workspaceRoot };
 }
 
 export function classifyLevel(pct: number, prefs: ContextPrefs): ContextLevel {
@@ -175,7 +237,9 @@ export function analyzeTranscriptFile(
   transcriptPath: string,
   sessionId: string,
   prefs: ContextPrefs,
-  annDir?: string
+  annDir?: string,
+  catalogEntry?: CatalogEntry,
+  hasCatalogDb = false
 ): ContextSnapshot | null {
   if (!fs.existsSync(transcriptPath)) return null;
 
@@ -210,6 +274,12 @@ export function analyzeTranscriptFile(
   let weightsSinceCheckpoint: RawStepWeight[] = [];
   let lastToolNameQueue: string[] = [];
 
+  let hasInteractiveUser = false;
+  let hasAgentDelegatedInput = false;
+  let firstStepIndex: number | null = null;
+  let hasQuoteInput = false;
+  let sampleSignalText = '';
+
   const lines = raw.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -222,20 +292,33 @@ export function analyzeTranscriptFile(
     }
 
     const type = typeof obj.type === 'string' ? obj.type : '';
+    const source = typeof obj.source === 'string' ? obj.source : '';
     const stepIndex = typeof obj.step_index === 'number' ? obj.step_index : i;
+    if (firstStepIndex === null && typeof obj.step_index === 'number') {
+      firstStepIndex = obj.step_index;
+    }
     const createdAt = typeof obj.created_at === 'string' ? obj.created_at : lastUpdatedAt;
     if (typeof obj.created_at === 'string') lastUpdatedAt = obj.created_at;
 
+    if (sampleSignalText.length < 3600 && typeof obj.content === 'string') {
+      if (type === 'USER_INPUT' || obj.content.includes('CHAT_FILE_OPENER_CONTEXT')) {
+        sampleSignalText += '\n' + obj.content.slice(0, 1200);
+      }
+    }
+
     if (type === 'USER_INPUT') {
+      if (source === 'USER_EXPLICIT' || source === '') {
+        hasInteractiveUser = true;
+      } else if (source.includes('AGENT') || source.includes('SUBAGENT')) {
+        hasAgentDelegatedInput = true;
+      }
       turns += 1;
       turnsSinceCheckpoint += 1;
       const content = typeof obj.content === 'string' ? obj.content : '';
+      if (content.includes('@[Quote]')) hasQuoteInput = true;
       if (!fallbackTitle && content) {
-        const clean = content
-          .replace(/<[^>]+>/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (clean.length >= 2) fallbackTitle = clean.slice(0, 36);
+        const cleaned = cleanFallbackTitle(content);
+        if (cleaned) fallbackTitle = cleaned;
       }
       weightsSinceCheckpoint.push({
         stepIndex,
@@ -397,8 +480,18 @@ export function analyzeTranscriptFile(
   // Downsample trend to max 30 points while preserving every checkpoint and the latest point
   const trend = downsampleTrend(trendAll, 30);
 
-  const pbTitle = annDir ? decodePbtxtTitle(path.join(annDir, `${sessionId}.pbtxt`)) : null;
-  const title = pbTitle || fallbackTitle || `会话 ${sessionId.slice(0, 8)}`;
+  const pbMeta = annDir ? decodePbtxtMeta(path.join(annDir, `${sessionId}.pbtxt`)) : { title: null, archived: false };
+  const title = pbMeta.title || catalogEntry?.title || fallbackTitle || `会话 ${sessionId.slice(0, 8)}`;
+  const isSubagent = !hasInteractiveUser && hasAgentDelegatedInput;
+  const isSideChat = Boolean(
+    (hasCatalogDb && !catalogEntry) ||
+      (firstStepIndex !== null && firstStepIndex > 0 && hasQuoteInput)
+  );
+  const inferred = inferProjectAndWorkspace(sampleSignalText || raw.slice(0, 4000), title);
+  const projectId = catalogEntry?.projectId || '';
+  const projectName = catalogEntry?.projectName || inferred.projectHint || '未归属项目';
+  const workspaceRoot = catalogEntry?.workspaceRoot || inferred.workspaceRoot;
+  const archived = Boolean(pbMeta.archived || catalogEntry?.ftsArchived || isCompactedTitle(title));
 
   return {
     sessionId,
@@ -432,6 +525,13 @@ export function analyzeTranscriptFile(
     composition,
     heavySteps,
     trend,
+    archived,
+    isSubagent,
+    isSideChat,
+    projectId,
+    projectName,
+    projectHint: projectName,
+    workspaceRoot,
   };
 }
 
@@ -463,15 +563,37 @@ export function buildContextPayload(
     };
   }
 
-  const candidates: { sessionId: string; tPath: string; mtimeMs: number }[] = [];
+  const catalog = loadConversationCatalog(root);
+  const hasCatalogDb = catalog.size > 0;
+
+  const candidates: {
+    sessionId: string;
+    tPath: string;
+    mtimeMs: number;
+    prelimArchived: boolean;
+    prelimSideChat: boolean;
+  }[] = [];
   for (const entry of fs.readdirSync(brainDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
+    const cat = catalog.get(entry.name);
+    if (cat?.isChildOrKilled && entry.name !== requestedSessionId) continue;
     const tPath = path.join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
     if (!fs.existsSync(tPath)) continue;
+    const pbMeta = decodePbtxtMeta(path.join(annDir, `${entry.name}.pbtxt`));
+    const prelimTitle = pbMeta.title || cat?.title || '';
+    if (isCompactedTitle(prelimTitle)) continue;
+    const prelimArchived = Boolean(pbMeta.archived || cat?.ftsArchived);
+    const prelimSideChat = hasCatalogDb && !cat;
     try {
       const st = fs.statSync(tPath);
       if (st.size > 0) {
-        candidates.push({ sessionId: entry.name, tPath, mtimeMs: st.mtimeMs });
+        candidates.push({
+          sessionId: entry.name,
+          tPath,
+          mtimeMs: st.mtimeMs,
+          prelimArchived,
+          prelimSideChat,
+        });
       }
     } catch {
       continue;
@@ -479,21 +601,44 @@ export function buildContextPayload(
   }
 
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const topCandidates = candidates.slice(0, 15);
+  const unarchivedCandidates = candidates
+    .filter((c) => !c.prelimArchived && !c.prelimSideChat)
+    .slice(0, 45);
+  const sideChatCandidates = candidates
+    .filter((c) => !c.prelimArchived && c.prelimSideChat)
+    .slice(0, 20);
+  const archivedCandidates = candidates.filter((c) => c.prelimArchived).slice(0, 15);
+  const topCandidates = [
+    ...unarchivedCandidates,
+    ...sideChatCandidates,
+    ...archivedCandidates,
+  ].sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  // If user requested a specific session outside top 15, ensure it's included
+  // If user requested a specific non-archived session outside top 45, ensure it's included
   if (
     requestedSessionId &&
     !topCandidates.some((c) => c.sessionId === requestedSessionId)
   ) {
     const found = candidates.find((c) => c.sessionId === requestedSessionId);
-    if (found) topCandidates.unshift(found);
+    if (found && !found.prelimArchived) topCandidates.unshift(found);
   }
 
   const snapshots: ContextSnapshot[] = [];
   for (const c of topCandidates) {
-    const snap = analyzeTranscriptFile(c.tPath, c.sessionId, prefs, annDir);
-    if (snap && snap.currentTokens > 0) {
+    const snap = analyzeTranscriptFile(
+      c.tPath,
+      c.sessionId,
+      prefs,
+      annDir,
+      catalog.get(c.sessionId),
+      hasCatalogDb
+    );
+    if (
+      snap &&
+      snap.currentTokens > 0 &&
+      !isCompactedTitle(snap.title) &&
+      (!snap.isSubagent || snap.sessionId === requestedSessionId)
+    ) {
       snapshots.push(snap);
     }
   }
@@ -509,14 +654,25 @@ export function buildContextPayload(
     ratio: s.ratio,
     level: s.level,
     checkpointsCount: s.checkpointsCount,
+    archived: s.archived,
+    isSideChat: s.isSideChat,
+    projectId: s.projectId,
+    projectName: s.projectName,
+    projectHint: s.projectHint,
+    workspaceRoot: s.workspaceRoot,
+    turns: s.turns,
   }));
 
   let active: ContextSnapshot | null = null;
   if (requestedSessionId) {
-    active = snapshots.find((s) => s.sessionId === requestedSessionId) ?? null;
+    const req = snapshots.find((s) => s.sessionId === requestedSessionId) ?? null;
+    if (req && !req.archived) active = req;
   }
   if (!active && snapshots.length > 0) {
-    active = snapshots[0];
+    active =
+      snapshots.find((s) => !s.archived && !s.isSideChat) ??
+      snapshots.find((s) => !s.archived) ??
+      null;
   }
 
   return {

@@ -53,6 +53,13 @@ export interface SessionMeta {
   ratio: number;
   level: ContextLevel;
   checkpointsCount: number;
+  archived?: boolean;
+  isSideChat?: boolean;
+  projectId?: string;
+  projectName?: string;
+  projectHint?: string;
+  workspaceRoot?: string | null;
+  turns?: number;
 }
 
 export interface ContextSnapshot {
@@ -90,6 +97,30 @@ export interface ContextSnapshot {
   composition: CompositionBreakdown;
   heavySteps: HeavyStep[];
   trend: TrendPoint[];
+  archived?: boolean;
+  isSubagent?: boolean;
+  isSideChat?: boolean;
+  projectId?: string;
+  projectName?: string;
+  projectHint?: string;
+  workspaceRoot?: string | null;
+}
+
+export interface MultiCompactResult {
+  ok: boolean;
+  bundlePath: string;
+  sessionCount: number;
+  totalSourceTokens: number;
+  inferredProject: string;
+  inferredProjectId?: string | null;
+  targetWorkspace: string | null;
+  suggestedTopic: string;
+  atlasMatchedCount: number;
+  promptText: string;
+  autoLaunched?: boolean;
+  launchedConversationId?: string | null;
+  launchedTitle?: string | null;
+  autoLaunchError?: string | null;
 }
 
 export interface ContextPayload {
@@ -97,4 +128,6 @@ export interface ContextPayload {
   active: ContextSnapshot | null;
   sessions: SessionMeta[];
   prefs: ContextPrefs;
+  /** True when the MCP server natively receives ANTIGRAVITY_LS_ADDRESS & ANTIGRAVITY_CSRF_TOKEN */
+  canServerLaunch?: boolean;
 }

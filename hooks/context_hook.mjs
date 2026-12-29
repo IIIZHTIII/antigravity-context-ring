@@ -108,6 +108,9 @@ function fmtCompactTokens(n) {
   return `${sign}${Math.round(abs)}`;
 }
 
+// shared/project_catalog.ts
+import { DatabaseSync } from "node:sqlite";
+
 // shared/types.ts
 var DEFAULT_PREFS = {
   warnPct: 70,
@@ -119,7 +122,7 @@ var DEFAULT_PREFS = {
 
 // shared/analyzer.ts
 function getDefaultAgyRoot() {
-  return path.join(os.homedir(), ".gemini", "antigravity");
+  return process.env.ANTIGRAVITY_ROOT || path.join(os.homedir(), ".gemini", "antigravity");
 }
 function getDefaultDataDir() {
   return process.env.PLUGIN_DATA || path.join(getDefaultAgyRoot(), "plugin_data", "context-ring");
@@ -155,12 +158,13 @@ function clampPct(n, min, max) {
   if (!Number.isFinite(n)) return min;
   return Math.min(max, Math.max(min, Math.round(n)));
 }
-function decodePbtxtTitle(pbtxtPath) {
+function decodePbtxtMeta(pbtxtPath) {
   try {
-    if (!fs.existsSync(pbtxtPath)) return null;
+    if (!fs.existsSync(pbtxtPath)) return { title: null, archived: false };
     const raw = fs.readFileSync(pbtxtPath, "utf-8");
+    const archived = /\barchived\s*:\s*true\b/.test(raw);
     const m = raw.match(/\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/);
-    if (!m) return null;
+    if (!m) return { title: null, archived };
     const escaped = m[1];
     const bytes = [];
     for (let i = 0; i < escaped.length; ) {
@@ -183,10 +187,49 @@ function decodePbtxtTitle(pbtxtPath) {
       }
     }
     const decoded = Buffer.from(bytes).toString("utf-8").trim();
-    return decoded || null;
+    return { title: decoded || null, archived };
   } catch {
-    return null;
+    return { title: null, archived: false };
   }
+}
+function isCompactedTitle(title) {
+  if (!title) return false;
+  return /[（(][^）)]*已(?:合流)?归档[）)]\s*$/.test(title.trim());
+}
+function cleanFallbackTitle(content) {
+  const stripped = content.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ").replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, " ").replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  if (!stripped) return null;
+  if (/@\[Quote\]/i.test(stripped)) {
+    const rest = stripped.replace(/@\[Quote\]/gi, "").replace(/\s+/g, " ").trim();
+    const label = rest ? `\u5F15\u7528 \xB7 ${rest}` : "\u5F15\u7528\u8FFD\u95EE";
+    return label.slice(0, 36);
+  }
+  return stripped.length >= 2 ? stripped.slice(0, 36) : null;
+}
+function inferProjectAndWorkspace(sampleText, title = "") {
+  let workspaceRoot = null;
+  const rootJsonMatch = sampleText.match(/"path"\s*:\s*"([A-Za-z]:\\\\[^"]+)"/);
+  if (rootJsonMatch) {
+    workspaceRoot = rootJsonMatch[1].replace(/\\\\/g, "\\");
+  } else {
+    const openedMatch = sampleText.match(/openedProjectRoots=\["([A-Za-z]:\\\\[^"]+)"/);
+    if (openedMatch) {
+      workspaceRoot = openedMatch[1].replace(/\\\\/g, "\\");
+    } else {
+      const posixMatch = sampleText.match(/"path"\s*:\s*"(\/[^"]+)"/);
+      if (posixMatch) workspaceRoot = posixMatch[1];
+    }
+  }
+  if (workspaceRoot) {
+    const base = path.basename(path.normalize(workspaceRoot)).trim();
+    if (base && !/^[A-Za-z]:?$/.test(base)) {
+      return { projectHint: base, workspaceRoot };
+    }
+  }
+  if (/antigravity|context-ring|memory-atlas|compact-new/i.test(title)) {
+    return { projectHint: "Antigravity", workspaceRoot };
+  }
+  return { projectHint: "\u901A\u7528\u4F1A\u8BDD", workspaceRoot };
 }
 function classifyLevel(pct, prefs) {
   if (pct >= prefs.criticalPct) return "critical";
@@ -218,7 +261,7 @@ function estimateRawChars(obj) {
   }
   return Math.max(20, chars);
 }
-function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir) {
+function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalogEntry, hasCatalogDb = false) {
   if (!fs.existsSync(transcriptPath)) return null;
   let stat;
   let raw = "";
@@ -247,6 +290,11 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir) {
   const trendAll = [];
   let weightsSinceCheckpoint = [];
   let lastToolNameQueue = [];
+  let hasInteractiveUser = false;
+  let hasAgentDelegatedInput = false;
+  let firstStepIndex = null;
+  let hasQuoteInput = false;
+  let sampleSignalText = "";
   const lines = raw.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -258,16 +306,31 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir) {
       continue;
     }
     const type = typeof obj.type === "string" ? obj.type : "";
+    const source = typeof obj.source === "string" ? obj.source : "";
     const stepIndex = typeof obj.step_index === "number" ? obj.step_index : i;
+    if (firstStepIndex === null && typeof obj.step_index === "number") {
+      firstStepIndex = obj.step_index;
+    }
     const createdAt = typeof obj.created_at === "string" ? obj.created_at : lastUpdatedAt;
     if (typeof obj.created_at === "string") lastUpdatedAt = obj.created_at;
+    if (sampleSignalText.length < 3600 && typeof obj.content === "string") {
+      if (type === "USER_INPUT" || obj.content.includes("CHAT_FILE_OPENER_CONTEXT")) {
+        sampleSignalText += "\n" + obj.content.slice(0, 1200);
+      }
+    }
     if (type === "USER_INPUT") {
+      if (source === "USER_EXPLICIT" || source === "") {
+        hasInteractiveUser = true;
+      } else if (source.includes("AGENT") || source.includes("SUBAGENT")) {
+        hasAgentDelegatedInput = true;
+      }
       turns += 1;
       turnsSinceCheckpoint += 1;
       const content = typeof obj.content === "string" ? obj.content : "";
+      if (content.includes("@[Quote]")) hasQuoteInput = true;
       if (!fallbackTitle && content) {
-        const clean = content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-        if (clean.length >= 2) fallbackTitle = clean.slice(0, 36);
+        const cleaned = cleanFallbackTitle(content);
+        if (cleaned) fallbackTitle = cleaned;
       }
       weightsSinceCheckpoint.push({
         stepIndex,
@@ -400,8 +463,17 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir) {
     };
   });
   const trend = downsampleTrend(trendAll, 30);
-  const pbTitle = annDir ? decodePbtxtTitle(path.join(annDir, `${sessionId}.pbtxt`)) : null;
-  const title = pbTitle || fallbackTitle || `\u4F1A\u8BDD ${sessionId.slice(0, 8)}`;
+  const pbMeta = annDir ? decodePbtxtMeta(path.join(annDir, `${sessionId}.pbtxt`)) : { title: null, archived: false };
+  const title = pbMeta.title || catalogEntry?.title || fallbackTitle || `\u4F1A\u8BDD ${sessionId.slice(0, 8)}`;
+  const isSubagent = !hasInteractiveUser && hasAgentDelegatedInput;
+  const isSideChat = Boolean(
+    hasCatalogDb && !catalogEntry || firstStepIndex !== null && firstStepIndex > 0 && hasQuoteInput
+  );
+  const inferred = inferProjectAndWorkspace(sampleSignalText || raw.slice(0, 4e3), title);
+  const projectId = catalogEntry?.projectId || "";
+  const projectName = catalogEntry?.projectName || inferred.projectHint || "\u672A\u5F52\u5C5E\u9879\u76EE";
+  const workspaceRoot = catalogEntry?.workspaceRoot || inferred.workspaceRoot;
+  const archived = Boolean(pbMeta.archived || catalogEntry?.ftsArchived || isCompactedTitle(title));
   return {
     sessionId,
     title,
@@ -433,7 +505,14 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir) {
     estTurnsRemaining,
     composition,
     heavySteps,
-    trend
+    trend,
+    archived,
+    isSubagent,
+    isSideChat,
+    projectId,
+    projectName,
+    projectHint: projectName,
+    workspaceRoot
   };
 }
 function downsampleTrend(points, maxPoints) {
@@ -521,7 +600,7 @@ async function main() {
   const convId = input.conversationId || path2.basename(path2.resolve(tPath, "..", "..", ".."));
   const annDir = path2.join(getDefaultAgyRoot(), "annotations");
   const snap = analyzeTranscriptFile(tPath, convId, prefs, annDir);
-  if (!snap || snap.currentTokens <= 0) {
+  if (!snap || snap.currentTokens <= 0 || snap.archived) {
     process.stdout.write("{}\n");
     return;
   }

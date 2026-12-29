@@ -1,6 +1,6 @@
 {
   "name": "antigravity-context-ring",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Minimalist DeepSeek-Harness-style context window ring & 0-token compaction reminder plugin for Google Antigravity",
   "scripts": {

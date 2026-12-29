@@ -66,6 +66,13 @@ npm run deploy     # 部署精简运行文件到 ~/.gemini/config/plugins/contex
 - **[Memory Atlas 记忆星图](https://github.com/IIIZHTIII/memory-atlas)**：本地 SQLite 长期记忆 + 3D 玻璃神经脑图 / 2D 知识图谱
 - **[Usage Pulse 用量日历](https://github.com/IIIZHTIII/usage-pulse)**：GitHub 风格月度 Token 用量热力图与模型分布统计
 
+## 更新日志
+
+### v1.1.0 (2026-12-29)
+- **多窗合流压缩（Multi-Session Merge）**：新增 `app_prepare_multi_compact` 工具、`shared/multi_compact.ts`、`shared/project_catalog.ts` 与 CLI 预筛脚本，支持在侧边栏勾选多个对话按时间轴合并预筛，并联动 Memory Atlas 对账去重。
+- **子会话与侧边追问双隔离**：自动过滤 `run_workflow` 子会话，并将划词引用侧边追问隔离至独立池，按项目分组展示更清晰。
+- **界面与技能说明升级**：优化 `App.tsx` / `styles.css` 多窗合流交互，同步更新 `SKILL.md` 区分单窗交棒与多窗合流。
+
 ## License
 
 [MIT](LICENSE) © 2026 IIIZHTIII

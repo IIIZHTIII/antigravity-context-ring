@@ -66,6 +66,13 @@ npm run deploy     # Deploys clean runtime files to ~/.gemini/config/plugins/con
 - **[Memory Atlas](https://github.com/IIIZHTIII/memory-atlas)**: Local SQLite long-term memory with 3D Neural Brain & 2D Knowledge Graph
 - **[Usage Pulse](https://github.com/IIIZHTIII/usage-pulse)**: GitHub-style monthly token usage heatmap & model breakdown
 
+## Changelog
+
+### v1.1.0 (2026-12-29)
+- **Multi-Session Merge**: Added `app_prepare_multi_compact`, `shared/multi_compact.ts`, `shared/project_catalog.ts`, and a CLI bundle script to merge multiple sessions chronologically with optional Memory Atlas reconciliation.
+- **Sub-session & Side-Chat Isolation**: Automatically filters `run_workflow` worker sub-sessions and isolates quote-forked side chats into their own pool with project grouping.
+- **UI & Skill Updates**: Enhanced multi-merge UI in `App.tsx` / `styles.css` and updated `SKILL.md`.
+
 ## License
 
 [MIT](LICENSE) © 2026 IIIZHTIII
