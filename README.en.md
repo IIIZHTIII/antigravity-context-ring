@@ -68,6 +68,10 @@ npm run deploy     # Deploys clean runtime files to ~/.gemini/config/plugins/con
 
 ## Changelog
 
+### v1.3.0 (2026-12-30)
+- **Verbatim User-Constraint Pinning in Multi-Compact**: `shared/multi_compact.ts` scans all user turns before pruning to pin red-line constraints, prohibitions, and temporary exceptions (exempt from turn pruning and 240-char truncation) into a dedicated top-level verbatim section of the compact bundle.
+- **200K Cognitive-Focus Soft Reminder for Large Windows**: Added configurable `warnTokens` (default `200,000`, `0` to disable) for large-window (`≥320K`) models — emits a gentle 0-token focus reminder at 200K with `+60K` cooldown without suppressing the `70%` warning threshold.
+
 ### v1.2.0 (2026-12-30)
 - **Massive Polling Speedup & Zero-SQLite Fast Hook**: Added `busy_timeout`, single-pass SQL scan, and DB/WAL caching in `project_catalog.ts`, `mtime/size` snapshot caching in `analyzer.ts`, lightweight `activeOnly` polling, and debounced slider updates; split out zero-SQLite `shared/analyzer_fast.ts` for ultra-fast `PostInvocation` hook execution.
 - **Accurate Model Limits & Token Breakdown**: Calibrated latest Gemini / Claude model context limits with prefix overrides and auto-calibration; upgraded token breakdown to incremental `PLANNER_RESPONSE` deltas + media payload awareness while preserving historical checkpoint curves.

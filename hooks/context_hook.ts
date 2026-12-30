@@ -22,8 +22,9 @@ interface HookInput {
 
 interface ConvHookState {
   lastNotifiedPct: number;
-  lastNotifiedLevel: ContextLevel | 'none';
+  lastNotifiedLevel: ContextLevel | 'soft_tokens' | 'none';
   lastNotifiedTurn: number;
+  lastNotifiedTokens?: number;
   lastCheckpointsCount: number;
   lastUpdatedAt: string;
 }
@@ -140,8 +141,15 @@ async function main(): Promise<void> {
   const effectiveTokens = Math.max(snap.currentTokens, snap.projectedNextTokens);
   const effectivePct =
     snap.contextLimit > 0 ? Math.round((effectiveTokens / snap.contextLimit) * 1000) / 10 : snap.pct;
-  const effectiveLevel: ContextLevel =
+  const baseLevel: ContextLevel =
     effectivePct >= prefs.criticalPct ? 'critical' : effectivePct >= prefs.warnPct ? 'warn' : 'safe';
+  // For large-window models (>=320K, e.g. 512K/1M), emit a gentle cognitive-focus reminder at warnTokens (default 200K)
+  const hitSoftTokens =
+    baseLevel === 'safe' &&
+    prefs.warnTokens > 0 &&
+    snap.contextLimit >= 320_000 &&
+    effectiveTokens >= prefs.warnTokens;
+  const effectiveLevel: ContextLevel | 'soft_tokens' = hitSoftTokens ? 'soft_tokens' : baseLevel;
   const effectiveRem = Math.max(0, snap.contextLimit - effectiveTokens);
 
   // Reset anti-spam cooldown if a compaction checkpoint happened or context dropped sharply
@@ -157,6 +165,7 @@ async function main(): Promise<void> {
         lastNotifiedPct: effectivePct,
         lastNotifiedLevel: 'safe',
         lastNotifiedTurn: snap.turns,
+        lastNotifiedTokens: effectiveTokens,
         lastCheckpointsCount: snap.checkpointsCount,
         lastUpdatedAt: new Date().toISOString(),
       };
@@ -173,7 +182,7 @@ async function main(): Promise<void> {
       shouldEmit = true;
     }
   } else {
-    // 'threshold' mode: completely quiet below warnPct; emit smart reminders at warn/critical with cooldown
+    // 'threshold' mode: quiet below thresholds; emit smart reminders at soft_tokens / warn / critical with cooldown
     if (effectiveLevel === 'critical') {
       if (
         !prev ||
@@ -190,8 +199,20 @@ async function main(): Promise<void> {
         compacted ||
         prev.lastNotifiedLevel === 'none' ||
         prev.lastNotifiedLevel === 'safe' ||
+        prev.lastNotifiedLevel === 'soft_tokens' ||
         effectivePct >= prev.lastNotifiedPct + 8 ||
         snap.turns >= prev.lastNotifiedTurn + 6
+      ) {
+        shouldEmit = true;
+      }
+    } else if (effectiveLevel === 'soft_tokens') {
+      const prevTok = prev?.lastNotifiedTokens ?? 0;
+      if (
+        !prev ||
+        compacted ||
+        prev.lastNotifiedLevel === 'none' ||
+        prev.lastNotifiedLevel === 'safe' ||
+        effectiveTokens >= prevTok + 60_000
       ) {
         shouldEmit = true;
       }
@@ -207,6 +228,7 @@ async function main(): Promise<void> {
     lastNotifiedPct: effectivePct,
     lastNotifiedLevel: effectiveLevel,
     lastNotifiedTurn: snap.turns,
+    lastNotifiedTokens: effectiveTokens,
     lastCheckpointsCount: snap.checkpointsCount,
     lastUpdatedAt: new Date().toISOString(),
   };
@@ -228,6 +250,11 @@ async function main(): Promise<void> {
     userMarkdown =
       `> ${glyph} **上下文水位 ${effectivePct.toFixed(0)}%**（\`${usedStr} / ${limitStr}\`，剩余 \`${remStr}\`${etaPart}）· ` +
       `建议适时使用 \`/compact\` 或 \`/compact-new\` 保持推理清晰。`;
+  } else if (effectiveLevel === 'soft_tokens') {
+    const softStr = fmtCompactTokens(prefs.warnTokens);
+    userMarkdown =
+      `> ${glyph} **长上下文聚焦提醒**（已达 \`${usedStr}\`，跨过 \`${softStr}\` 软提醒线 · ${effectivePct.toFixed(0)}% of \`${limitStr}\`）· ` +
+      `虽距模型硬上限仍有余量，建议适时 \`/compact-new\` 防止长对话主线漂移与缓存膨胀。`;
   } else {
     // always_compact safe subtle single line
     userMarkdown = `${glyph} 上下文 **${effectivePct.toFixed(0)}%**（\`${usedStr} / ${limitStr}\` · ${snap.modelLabel} · 缓存命中 ${snap.cacheHitRate.toFixed(0)}%）`;

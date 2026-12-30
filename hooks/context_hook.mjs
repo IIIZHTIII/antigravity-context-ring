@@ -137,6 +137,7 @@ function fmtCompactTokens(n) {
 var DEFAULT_PREFS = {
   warnPct: 70,
   criticalPct: 85,
+  warnTokens: 2e5,
   hookMode: "threshold",
   theme: "auto",
   modelLimitOverrides: {}
@@ -160,6 +161,8 @@ function loadPrefsFast(dataDir) {
     const raw = JSON.parse(fs.readFileSync(file, "utf-8"));
     const warnPct = clampPct(raw.warnPct ?? DEFAULT_PREFS.warnPct, 30, 95);
     const criticalPct = clampPct(Math.max(warnPct + 5, raw.criticalPct ?? DEFAULT_PREFS.criticalPct), 40, 99);
+    const rawWarnTokens = raw.warnTokens === void 0 ? DEFAULT_PREFS.warnTokens : Number(raw.warnTokens);
+    const warnTokens = !Number.isFinite(rawWarnTokens) || rawWarnTokens <= 0 ? 0 : Math.min(1e6, Math.max(4e4, Math.round(rawWarnTokens)));
     const hookMode = raw.hookMode === "always_compact" || raw.hookMode === "off" || raw.hookMode === "threshold" ? raw.hookMode : DEFAULT_PREFS.hookMode;
     const theme = raw.theme === "light" || raw.theme === "dark" || raw.theme === "auto" ? raw.theme : DEFAULT_PREFS.theme;
     const overrides = {};
@@ -171,7 +174,7 @@ function loadPrefsFast(dataDir) {
         }
       }
     }
-    return { warnPct, criticalPct, hookMode, theme, modelLimitOverrides: overrides };
+    return { warnPct, criticalPct, warnTokens, hookMode, theme, modelLimitOverrides: overrides };
   } catch {
     return { ...DEFAULT_PREFS, modelLimitOverrides: {} };
   }
@@ -419,7 +422,9 @@ async function main() {
   const prev = stateMap[convId];
   const effectiveTokens = Math.max(snap.currentTokens, snap.projectedNextTokens);
   const effectivePct = snap.contextLimit > 0 ? Math.round(effectiveTokens / snap.contextLimit * 1e3) / 10 : snap.pct;
-  const effectiveLevel = effectivePct >= prefs.criticalPct ? "critical" : effectivePct >= prefs.warnPct ? "warn" : "safe";
+  const baseLevel = effectivePct >= prefs.criticalPct ? "critical" : effectivePct >= prefs.warnPct ? "warn" : "safe";
+  const hitSoftTokens = baseLevel === "safe" && prefs.warnTokens > 0 && snap.contextLimit >= 32e4 && effectiveTokens >= prefs.warnTokens;
+  const effectiveLevel = hitSoftTokens ? "soft_tokens" : baseLevel;
   const effectiveRem = Math.max(0, snap.contextLimit - effectiveTokens);
   const compacted = prev !== void 0 && (snap.checkpointsCount > prev.lastCheckpointsCount || effectivePct + 15 < prev.lastNotifiedPct);
   if (effectiveLevel === "safe" && prefs.hookMode !== "always_compact") {
@@ -428,6 +433,7 @@ async function main() {
         lastNotifiedPct: effectivePct,
         lastNotifiedLevel: "safe",
         lastNotifiedTurn: snap.turns,
+        lastNotifiedTokens: effectiveTokens,
         lastCheckpointsCount: snap.checkpointsCount,
         lastUpdatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
@@ -447,7 +453,12 @@ async function main() {
         shouldEmit = true;
       }
     } else if (effectiveLevel === "warn") {
-      if (!prev || compacted || prev.lastNotifiedLevel === "none" || prev.lastNotifiedLevel === "safe" || effectivePct >= prev.lastNotifiedPct + 8 || snap.turns >= prev.lastNotifiedTurn + 6) {
+      if (!prev || compacted || prev.lastNotifiedLevel === "none" || prev.lastNotifiedLevel === "safe" || prev.lastNotifiedLevel === "soft_tokens" || effectivePct >= prev.lastNotifiedPct + 8 || snap.turns >= prev.lastNotifiedTurn + 6) {
+        shouldEmit = true;
+      }
+    } else if (effectiveLevel === "soft_tokens") {
+      const prevTok = prev?.lastNotifiedTokens ?? 0;
+      if (!prev || compacted || prev.lastNotifiedLevel === "none" || prev.lastNotifiedLevel === "safe" || effectiveTokens >= prevTok + 6e4) {
         shouldEmit = true;
       }
     }
@@ -460,6 +471,7 @@ async function main() {
     lastNotifiedPct: effectivePct,
     lastNotifiedLevel: effectiveLevel,
     lastNotifiedTurn: snap.turns,
+    lastNotifiedTokens: effectiveTokens,
     lastCheckpointsCount: snap.checkpointsCount,
     lastUpdatedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
@@ -475,6 +487,9 @@ async function main() {
 > \u5373\u5C06\u89E6\u53CA ${snap.modelLabel} \u786C\u4E0A\u9650\uFF0C\u5EFA\u8BAE\u7ACB\u523B\u6267\u884C \`/compact\` \u539F\u4F4D\u538B\u7F29\uFF0C\u6216\u6267\u884C \`/compact-new\` \u65E0\u635F\u4EA4\u63A5\u65B0\u5BF9\u8BDD\u3002`;
   } else if (effectiveLevel === "warn") {
     userMarkdown = `> ${glyph} **\u4E0A\u4E0B\u6587\u6C34\u4F4D ${effectivePct.toFixed(0)}%**\uFF08\`${usedStr} / ${limitStr}\`\uFF0C\u5269\u4F59 \`${remStr}\`${etaPart}\uFF09\xB7 \u5EFA\u8BAE\u9002\u65F6\u4F7F\u7528 \`/compact\` \u6216 \`/compact-new\` \u4FDD\u6301\u63A8\u7406\u6E05\u6670\u3002`;
+  } else if (effectiveLevel === "soft_tokens") {
+    const softStr = fmtCompactTokens(prefs.warnTokens);
+    userMarkdown = `> ${glyph} **\u957F\u4E0A\u4E0B\u6587\u805A\u7126\u63D0\u9192**\uFF08\u5DF2\u8FBE \`${usedStr}\`\uFF0C\u8DE8\u8FC7 \`${softStr}\` \u8F6F\u63D0\u9192\u7EBF \xB7 ${effectivePct.toFixed(0)}% of \`${limitStr}\`\uFF09\xB7 \u867D\u8DDD\u6A21\u578B\u786C\u4E0A\u9650\u4ECD\u6709\u4F59\u91CF\uFF0C\u5EFA\u8BAE\u9002\u65F6 \`/compact-new\` \u9632\u6B62\u957F\u5BF9\u8BDD\u4E3B\u7EBF\u6F02\u79FB\u4E0E\u7F13\u5B58\u81A8\u80C0\u3002`;
   } else {
     userMarkdown = `${glyph} \u4E0A\u4E0B\u6587 **${effectivePct.toFixed(0)}%**\uFF08\`${usedStr} / ${limitStr}\` \xB7 ${snap.modelLabel} \xB7 \u7F13\u5B58\u547D\u4E2D ${snap.cacheHitRate.toFixed(0)}%\uFF09`;
   }

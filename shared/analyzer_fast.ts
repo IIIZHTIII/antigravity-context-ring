@@ -49,6 +49,11 @@ export function loadPrefsFast(dataDir: string): ContextPrefs {
     const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<ContextPrefs>;
     const warnPct = clampPct(raw.warnPct ?? DEFAULT_PREFS.warnPct, 30, 95);
     const criticalPct = clampPct(Math.max(warnPct + 5, raw.criticalPct ?? DEFAULT_PREFS.criticalPct), 40, 99);
+    const rawWarnTokens = raw.warnTokens === undefined ? DEFAULT_PREFS.warnTokens : Number(raw.warnTokens);
+    const warnTokens =
+      !Number.isFinite(rawWarnTokens) || rawWarnTokens <= 0
+        ? 0
+        : Math.min(1_000_000, Math.max(40_000, Math.round(rawWarnTokens)));
     const hookMode =
       raw.hookMode === 'always_compact' || raw.hookMode === 'off' || raw.hookMode === 'threshold'
         ? raw.hookMode
@@ -66,7 +71,7 @@ export function loadPrefsFast(dataDir: string): ContextPrefs {
         }
       }
     }
-    return { warnPct, criticalPct, hookMode, theme, modelLimitOverrides: overrides };
+    return { warnPct, criticalPct, warnTokens, hookMode, theme, modelLimitOverrides: overrides };
   } catch {
     return { ...DEFAULT_PREFS, modelLimitOverrides: {} };
   }

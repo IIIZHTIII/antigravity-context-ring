@@ -61,6 +61,11 @@ export function loadPrefs(dataDir: string): ContextPrefs {
       40,
       99
     );
+    const rawWarnTokens = raw.warnTokens === undefined ? DEFAULT_PREFS.warnTokens : Number(raw.warnTokens);
+    const warnTokens =
+      !Number.isFinite(rawWarnTokens) || rawWarnTokens <= 0
+        ? 0
+        : Math.min(1_000_000, Math.max(40_000, Math.round(rawWarnTokens)));
     const hookMode =
       raw.hookMode === 'always_compact' || raw.hookMode === 'off' || raw.hookMode === 'threshold'
         ? raw.hookMode
@@ -78,7 +83,7 @@ export function loadPrefs(dataDir: string): ContextPrefs {
         }
       }
     }
-    return { warnPct, criticalPct, hookMode, theme, modelLimitOverrides: overrides };
+    return { warnPct, criticalPct, warnTokens, hookMode, theme, modelLimitOverrides: overrides };
   } catch {
     return { ...DEFAULT_PREFS, modelLimitOverrides: {} };
   }
@@ -98,9 +103,15 @@ export function savePrefs(dataDir: string, patch: Partial<ContextPrefs>): Contex
     40,
     99
   );
+  const rawWarnTokens = patch.warnTokens === undefined ? prev.warnTokens : Number(patch.warnTokens);
+  const warnTokens =
+    !Number.isFinite(rawWarnTokens) || rawWarnTokens <= 0
+      ? 0
+      : Math.min(1_000_000, Math.max(40_000, Math.round(rawWarnTokens)));
   const next: ContextPrefs = {
     warnPct,
     criticalPct,
+    warnTokens,
     hookMode: patch.hookMode ?? prev.hookMode,
     theme: patch.theme ?? prev.theme,
     modelLimitOverrides: mergedOverrides,

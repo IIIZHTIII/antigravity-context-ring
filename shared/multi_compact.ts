@@ -247,6 +247,19 @@ function extractSingleSession(
   };
 }
 
+const CONSTRAINT_SIGNAL_RE =
+  /(?:禁止|严禁|不要|别碰|切勿|不能|不可|必须|务必|只改|只动|仅改|仅更新|优先(?:更新|使用|保留)|改为|换成|不再|红线|封存|临时例外|千万别|绝不|以后都|统一按|统一用|别删|不要删|do\s+not|don't|never\s+touch|must\s+not|only\s+edit|forbid|strictly)/i;
+
+function extractConstraintSnippets(userText: string): string[] {
+  if (!userText || !CONSTRAINT_SIGNAL_RE.test(userText)) return [];
+  const pieces = userText
+    .split(/[\r\n。！？；;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 6 && CONSTRAINT_SIGNAL_RE.test(s));
+  if (pieces.length === 0) return [userText.trim().slice(0, 280)];
+  return pieces.slice(0, 3).map((s) => (s.length > 280 ? `${s.slice(0, 279)}…` : s));
+}
+
 function sliceHeadTail(text: string, budget: number): string {
   const flat = text.replace(/\r?\n+/g, ' ⏎ ').trim();
   if (flat.length <= budget) return flat;
@@ -462,14 +475,56 @@ export async function prepareMultiCompactBundle(
 
   const totalSourceTokens = extracted.reduce((acc, s) => acc + s.currentTokens, 0);
 
+  // Extract verbatim user constraints / temporary exceptions across ALL turns before any pruning
+  const pinnedConstraints: {
+    sessIdx: number;
+    sessTitle: string;
+    turnNum: number;
+    startLine: number;
+    endLine: number;
+    createdAt: string;
+    snippet: string;
+  }[] = [];
+  const seenConstraintNorm = new Set<string>();
+  extracted.forEach((sess, sIdx) => {
+    for (const t of sess.turns) {
+      const snippets = extractConstraintSnippets(t.userText);
+      for (const sn of snippets) {
+        const norm = sn.toLowerCase().replace(/\s+/g, '');
+        if (seenConstraintNorm.has(norm)) continue;
+        seenConstraintNorm.add(norm);
+        pinnedConstraints.push({
+          sessIdx: sIdx + 1,
+          sessTitle: sess.title,
+          turnNum: t.turnNum,
+          startLine: t.startLine,
+          endLine: t.endLine,
+          createdAt: t.createdAt,
+          snippet: sn,
+        });
+      }
+    }
+  });
+
   // Pre-select turns per session FIRST so budget divides by actual kept turns (not dropped turns!)
+  // Always pin constraint/exception turns so mid-session bans/overrides are NEVER pruned out
   const selectedPerSession = extracted.map((sess) => {
     if (sess.turns.length <= 14) return sess.turns;
     const kept = sess.turns.filter(
-      (t, i) => i < 3 || t.touchedFiles.length > 0 || i >= sess.turns.length - 7
+      (t, i) =>
+        i < 3 ||
+        t.touchedFiles.length > 0 ||
+        CONSTRAINT_SIGNAL_RE.test(t.userText) ||
+        i >= sess.turns.length - 7
     );
-    // Cap runaway file-editing turns at 26 per session (first 3 + latest 23)
-    return kept.length <= 26 ? kept : [...kept.slice(0, 3), ...kept.slice(-23)];
+    if (kept.length <= 26) return kept;
+    const mandatory = new Set<number>();
+    for (let k = 0; k < Math.min(3, kept.length); k++) mandatory.add(kept[k].turnNum);
+    for (let k = Math.max(0, kept.length - 18); k < kept.length; k++) mandatory.add(kept[k].turnNum);
+    for (const t of kept) {
+      if (CONSTRAINT_SIGNAL_RE.test(t.userText)) mandatory.add(t.turnNum);
+    }
+    return kept.filter((t) => mandatory.has(t.turnNum));
   });
   const totalSelectedTurns = Math.max(
     1,
@@ -489,6 +544,7 @@ export async function prepareMultiCompactBundle(
   md.push(`- **源会话数量**：${extracted.length} 个（源窗口累计 ~${fmtCompactTokens(totalSourceTokens)} Tokens）`);
   md.push(`- **合流后自动归档源会话**：\`${archiveSources ? 'true' : 'false'}\``);
   md.push(`- **联动 Memory Atlas 去重演进**：\`${syncAtlas ? 'true' : 'false'}\``);
+  md.push(`- **捕获用户红线约束/临时例外**：${pinnedConstraints.length} 条`);
   md.push(
     `- **待归档源会话 ID 列表 (\`archiveSessionIds\`)**：\`${JSON.stringify(
       extracted.map((s) => ({ id: s.sessionId, title: s.title }))
@@ -496,11 +552,27 @@ export async function prepareMultiCompactBundle(
   );
   md.push('');
 
+  const hasConstraintsSec = pinnedConstraints.length > 0;
+  const atlasSecNum = hasConstraintsSec ? 3 : 2;
   const hasFilesSec = allModifiedFiles.length > 0;
-  const timelineSecNum = hasFilesSec ? 4 : 3;
+  const filesSecNum = atlasSecNum + 1;
+  const timelineSecNum = hasFilesSec ? filesSecNum + 1 : atlasSecNum + 1;
   const indexSecNum = timelineSecNum + 1;
 
-  md.push('## 2. 记忆星图（Memory Atlas）现有同项目节点对账单');
+  if (hasConstraintsSec) {
+    md.push('## 2. 红线约束、禁令与临时例外（原文保真置顶，合流时严禁压缩丢弃！）');
+    md.push(
+      '> 以下条目直接抽取自用户原始发言中的禁令、作用域例外与强制偏好（按旧 → 新排序）。若较晚条目明确推翻或解除了较早约束，以最新一条为准并注明；其余必须原样保留进最终交接摘要的「红线约束与临时例外」常驻栏！'
+    );
+    for (const c of pinnedConstraints.slice(-24)) {
+      md.push(
+        `- **[源会话 #${c.sessIdx} · Turn ${c.turnNum} (\`L${c.startLine}-L${c.endLine}\`)]** ${c.snippet}`
+      );
+    }
+    md.push('');
+  }
+
+  md.push(`## ${atlasSecNum}. 记忆星图（Memory Atlas）现有同项目节点对账单`);
   if (!syncAtlas) {
     md.push('- 用户已关闭本次星图显式对账（交接 `.md` 落盘仍由 `PostToolUse` 钩子自动同源去重）。');
   } else if (atlasNodes.length === 0) {
@@ -516,7 +588,7 @@ export async function prepareMultiCompactBundle(
   md.push('');
 
   if (hasFilesSec) {
-    md.push('## 3. 跨会话涉及修改/创建的关键文件汇总');
+    md.push(`## ${filesSecNum}. 跨会话涉及修改/创建的关键文件汇总`);
     for (const f of allModifiedFiles.slice(0, 30)) {
       md.push(`- \`${f}\``);
     }
@@ -548,12 +620,14 @@ export async function prepareMultiCompactBundle(
       prevEndLine = t.endLine;
 
       const isRecentTurn = isLatestSess && ti >= selectedTurns.length - 3;
+      const isConstraintTurn = CONSTRAINT_SIGNAL_RE.test(t.userText);
       const turnBudget = isRecentTurn ? Math.min(1200, Math.round(baseReplyBudget * 1.5)) : baseReplyBudget;
-      const uShort = t.userText.slice(0, 240);
+      const uShort = t.userText.slice(0, isConstraintTurn ? 520 : 240);
       const aClean = sliceHeadTail(t.assistantConclusion, turnBudget);
       const fNote = t.touchedFiles.length > 0 ? ` | 改动: ${t.touchedFiles.map((f) => path.basename(f)).join(', ')}` : '';
+      const cTag = isConstraintTurn ? ' 🔒[含约束/例外]' : '';
       md.push(
-        `- **Turn ${t.turnNum} (\`L${t.startLine}-L${t.endLine}\`, ${t.createdAt})**${fNote}`
+        `- **Turn ${t.turnNum} (\`L${t.startLine}-L${t.endLine}\`, ${t.createdAt})**${cTag}${fNote}`
       );
       md.push(`  - 提问：${uShort}`);
       if (aClean) {
@@ -563,7 +637,7 @@ export async function prepareMultiCompactBundle(
     md.push('');
   });
 
-  md.push(`## ${indexSecNum}. 多源原始日志回查索引表（请原样或精炼附入最终交接 \`.md\` 第 6 节末尾）`);
+  md.push(`## ${indexSecNum}. 多源原始日志回查索引表（请原样或精炼附入最终交接 \`.md\` 末尾）`);
   md.push('| 顺位 | 源会话标题 | 会话 ID | 最后更新时间 | 轮数 | 原始日志路径 (`transcript.jsonl`) |');
   md.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
   extracted.forEach((sess, idx) => {

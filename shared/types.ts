@@ -5,6 +5,8 @@ export type ThemePref = 'auto' | 'light' | 'dark';
 export interface ContextPrefs {
   warnPct: number;
   criticalPct: number;
+  /** Optional absolute token soft-warning floor for large-window (>=320K) models (0 to disable). */
+  warnTokens: number;
   hookMode: HookMode;
   theme: ThemePref;
   /** Optional per-model hard limit overrides in tokens, e.g. { "gemini-4-neon-xhigh": 512000 } */
@@ -14,6 +16,7 @@ export interface ContextPrefs {
 export const DEFAULT_PREFS: ContextPrefs = {
   warnPct: 70,
   criticalPct: 85,
+  warnTokens: 200_000,
   hookMode: 'threshold',
   theme: 'auto',
   modelLimitOverrides: {},

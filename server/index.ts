@@ -180,6 +180,7 @@ const TOOLS = [
       properties: {
         warnPct: { type: 'number' },
         criticalPct: { type: 'number' },
+        warnTokens: { type: 'number' },
         hookMode: { type: 'string', enum: ['threshold', 'always_compact', 'off'] },
         theme: { type: 'string', enum: ['auto', 'light', 'dark'] },
         modelLimitOverrides: {
@@ -316,6 +317,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const patch: Partial<ContextPrefs> = {};
     if (typeof args.warnPct === 'number') patch.warnPct = args.warnPct;
     if (typeof args.criticalPct === 'number') patch.criticalPct = args.criticalPct;
+    if (typeof args.warnTokens === 'number') patch.warnTokens = args.warnTokens;
     if (args.hookMode === 'threshold' || args.hookMode === 'always_compact' || args.hookMode === 'off') {
       patch.hookMode = args.hookMode as HookMode;
     }

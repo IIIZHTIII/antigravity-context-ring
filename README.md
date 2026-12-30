@@ -68,6 +68,10 @@ npm run deploy     # 部署精简运行文件到 ~/.gemini/config/plugins/contex
 
 ## 更新日志
 
+### v1.3.0 (2026-12-30)
+- **多窗合流「红线约束与临时例外」原文保真置顶**：`shared/multi_compact.ts` 在离线抽轮前全量识别用户禁令、作用域例外与覆盖要求（免裁、免 240 字截断），自动在预筛包第 2 节生成原文保真置顶栏并加锁标记，避免长程压缩把关键临时约束切丢。
+- **大窗口模型 `200K` 认知聚焦 0-Token 软提醒**：新增可配置 `warnTokens`（默认 `200,000`，`0` 为关闭），对 `≥320K` 窗口（如 512K / 1M 模型）在跨过 200K 时温和提醒防主线漂移（带 `+60K` 冷却且不阻塞 `70%` 正式预警）。
+
 ### v1.2.0 (2026-12-30)
 - **百倍轮询提速与零 SQLite 极速钩子**：`project_catalog.ts` 新增 `busy_timeout`、单次 SQL 扫描与 DB/WAL 缓存，`analyzer.ts` 引入 `mtime/size` 快照缓存，拆分 `activeOnly` 轻量轮询与滑块防抖并发锁；新增无 SQLite 依赖的 `shared/analyzer_fast.ts`，大幅瘦身并加速 `PostInvocation` 钩子。
 - **模型上限纠偏与构成拆解校准**：完善 Gemini / Claude 5 等最新模型上下文窗口上限与前缀覆盖、无 checkpoint 自动校准；改用相邻 `PLANNER_RESPONSE` 实测增量与多媒体负载精准拆解构成，真实保留历史 checkpoint 曲线。
