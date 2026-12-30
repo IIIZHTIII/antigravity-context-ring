@@ -135,12 +135,17 @@ export const App: React.FC = () => {
   const [multiFeedback, setMultiFeedback] = useState<string | null>(null);
   const [lastCopiedPrompt, setLastCopiedPrompt] = useState<string | null>(null);
   const [reCopied, setReCopied] = useState(false);
+  const [multiSearch, setMultiSearch] = useState('');
 
   const bridgeRef = useRef<ContextRingBridge | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef<string | null>(null);
   const activeRef = useRef<ContextPayload['active']>(null);
   const lastAutoFallbackRef = useRef<string | null>(null);
+  const pollInFlightRef = useRef(false);
+  const pollTickRef = useRef(0);
+  const prefSaveTimerRef = useRef<number | null>(null);
+  const pendingPrefsPatchRef = useRef<Partial<ContextPrefs>>({});
   pinnedRef.current = pinnedSessionId;
 
   const prefs: ContextPrefs = payload?.prefs ?? DEFAULT_PREFS;
@@ -153,15 +158,45 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute('data-theme', effectiveTheme);
   }, [effectiveTheme]);
 
-  const fetchLatest = useCallback(async (sessionOverride?: string | null, silent = false) => {
-    if (!bridgeRef.current) return;
-    if (!silent) setLoading(true);
-    const sid = sessionOverride !== undefined ? sessionOverride : pinnedRef.current;
-    const args = sid ? { sessionId: sid } : {};
-    const res = await bridgeRef.current.callTool<ContextPayload>('app_get_context', args);
-    if (res) setPayload(res);
-    if (!silent) setLoading(false);
-  }, []);
+  const fetchLatest = useCallback(
+    async (sessionOverride?: string | null, silent = false, activeOnly = false) => {
+      if (!bridgeRef.current) return;
+      if (silent && pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      try {
+        if (!silent) setLoading(true);
+        const sid = sessionOverride !== undefined ? sessionOverride : pinnedRef.current;
+        const args: Record<string, unknown> = {};
+        if (sid) args.sessionId = sid;
+        if (activeOnly) args.activeOnly = true;
+        const res = await bridgeRef.current.callTool<ContextPayload & { activeOnly?: boolean }>(
+          'app_get_context',
+          args
+        );
+        if (res) {
+          if (res.activeOnly) {
+            setPayload((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    generatedAt: res.generatedAt,
+                    active: res.active,
+                    prefs: res.prefs,
+                    canServerLaunch: res.canServerLaunch ?? prev.canServerLaunch,
+                  }
+                : { ...res, sessions: res.sessions ?? [] }
+            );
+          } else {
+            setPayload(res);
+          }
+        }
+      } finally {
+        pollInFlightRef.current = false;
+        if (!silent) setLoading(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     const bridge = new ContextRingBridge({
@@ -173,16 +208,20 @@ export const App: React.FC = () => {
 
     let timer: number | undefined;
     void bridge.init().then(async () => {
-      await fetchLatest(null, false);
+      await fetchLatest(null, false, false);
       timer = window.setInterval(() => {
         if (document.visibilityState === 'visible') {
-          void fetchLatest(undefined, true);
+          pollTickRef.current += 1;
+          // Fast activeOnly poll every 3s (<5ms); full catalog refresh every 18s (6th tick)
+          const fullRefresh = pollTickRef.current % 6 === 0;
+          void fetchLatest(undefined, true, !fullRefresh);
         }
       }, 3000);
     });
 
     return () => {
       if (timer) window.clearInterval(timer);
+      if (prefSaveTimerRef.current) window.clearTimeout(prefSaveTimerRef.current);
     };
   }, [fetchLatest]);
 
@@ -197,13 +236,35 @@ export const App: React.FC = () => {
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  const updatePrefs = useCallback(async (patch: Partial<ContextPrefs>) => {
+  const updatePrefs = useCallback(async (patch: Partial<ContextPrefs>, debounceMs = 0) => {
+    // Optimistically update local prefs immediately so sliders feel instant
+    setPayload((prev) =>
+      prev ? { ...prev, prefs: { ...prev.prefs, ...patch } } : prev
+    );
     if (!bridgeRef.current) return;
-    const sid = pinnedRef.current;
-    const args: Record<string, unknown> = { ...patch };
-    if (sid) args.sessionId = sid;
-    const res = await bridgeRef.current.callTool<ContextPayload>('app_save_prefs', args);
-    if (res) setPayload(res);
+    pendingPrefsPatchRef.current = { ...pendingPrefsPatchRef.current, ...patch };
+    const flush = async () => {
+      const merged = pendingPrefsPatchRef.current;
+      pendingPrefsPatchRef.current = {};
+      if (!bridgeRef.current || Object.keys(merged).length === 0) return;
+      const sid = pinnedRef.current;
+      const args: Record<string, unknown> = { ...merged };
+      if (sid) args.sessionId = sid;
+      const res = await bridgeRef.current.callTool<ContextPayload>('app_save_prefs', args);
+      if (res) setPayload(res);
+    };
+    if (prefSaveTimerRef.current) {
+      window.clearTimeout(prefSaveTimerRef.current);
+      prefSaveTimerRef.current = null;
+    }
+    if (debounceMs > 0) {
+      prefSaveTimerRef.current = window.setTimeout(() => {
+        prefSaveTimerRef.current = null;
+        void flush();
+      }, debounceMs);
+    } else {
+      await flush();
+    }
   }, []);
 
   const handleCopyCompact = useCallback(async () => {
@@ -219,9 +280,13 @@ export const App: React.FC = () => {
       return;
     }
     setConfirmCompactNew(false);
-    if (!bridgeRef.current) return;
+    if (!bridgeRef.current || !activeRef.current) return;
 
-    if (canMessage) {
+    const targetId = activeRef.current.sessionId;
+    const isPinnedDifferent = pinnedRef.current !== null;
+
+    // Only use generic "当前对话" shortcut when NOT pinned to another session!
+    if (canMessage && !isPinnedDifferent) {
       const ok = await bridgeRef.current.sendMessage(
         '/compact-new 请把当前对话的核心结论与进度无损落盘为精简交接摘要，并在同项目开启轻量新对话接棒。'
       );
@@ -232,25 +297,31 @@ export const App: React.FC = () => {
       return;
     }
 
-    if (canServerLaunch && activeRef.current) {
-      const res = await bridgeRef.current.callTool<MultiCompactResult>(
-        'app_prepare_multi_compact',
-        {
-          sessionIds: [activeRef.current.sessionId],
-          syncMemoryAtlas: true,
-          archiveSources: true,
-          autoLaunch: true,
-        }
-      );
-      if (res?.autoLaunched) {
+    // For pinned sessions, Global View, or server-launch mode: generate explicit target bundle
+    const res = await bridgeRef.current.callTool<MultiCompactResult>(
+      'app_prepare_multi_compact',
+      {
+        sessionIds: [targetId],
+        syncMemoryAtlas: true,
+        archiveSources: true,
+        autoLaunch: canServerLaunch && !canMessage,
+      }
+    );
+    if (!res) return;
+    if (res.autoLaunched) {
+      setSentCompactNew(true);
+      window.setTimeout(() => setSentCompactNew(false), 3500);
+    } else if (canMessage && res.promptText) {
+      const ok = await bridgeRef.current.sendMessage(res.promptText);
+      if (ok) {
         setSentCompactNew(true);
         window.setTimeout(() => setSentCompactNew(false), 3500);
-      } else if (res?.promptText) {
-        await copyTextToClipboard(res.promptText);
-        setLastCopiedPrompt(res.promptText);
-        setMultiOpen(true);
-        setMultiFeedback('后台直连未就绪，已复制单窗交棒指令 · 请切回对话 Ctrl+V 发送');
       }
+    } else if (res.promptText) {
+      await copyTextToClipboard(res.promptText);
+      setLastCopiedPrompt(res.promptText);
+      setMultiOpen(true);
+      setMultiFeedback('已生成并复制单窗交棒指令 · 请切回对话 Ctrl+V 发送');
     }
   }, [confirmCompactNew, canMessage, canServerLaunch]);
 
@@ -281,16 +352,19 @@ export const App: React.FC = () => {
     [sessions]
   );
 
-  const visibleSessionsPool = useMemo(
-    () =>
-      sessions.filter(
-        (s) =>
-          !isCompactedSessionTitle(s.title) &&
-          (showArchived ? true : !s.archived) &&
-          (showSideChats ? true : !s.isSideChat)
-      ),
-    [sessions, showArchived, showSideChats]
-  );
+  const visibleSessionsPool = useMemo(() => {
+    const q = multiSearch.trim().toLowerCase();
+    return sessions.filter(
+      (s) =>
+        !isCompactedSessionTitle(s.title) &&
+        (showArchived ? true : !s.archived) &&
+        (showSideChats ? true : !s.isSideChat) &&
+        (!q ||
+          s.title.toLowerCase().includes(q) ||
+          resolveProjectLabel(s).toLowerCase().includes(q) ||
+          s.sessionId.toLowerCase().includes(q))
+    );
+  }, [sessions, showArchived, showSideChats, multiSearch]);
 
   // Auto-unpin when a pinned session is archived or compacted via /compact-new
   useEffect(() => {
@@ -396,6 +470,27 @@ export const App: React.FC = () => {
     () => selectedSessionsMeta.reduce((sum, s) => sum + s.currentTokens, 0),
     [selectedSessionsMeta]
   );
+
+  const handleSelectProjectHighWater = useCallback(() => {
+    const targetProj =
+      effectiveProjectFilter !== 'ALL'
+        ? effectiveProjectFilter
+        : activeProjectName || (allProjectGroups[0]?.name ?? '');
+    if (!targetProj) return;
+    const projMain = visibleSessionsPool.filter(
+      (s) => !s.archived && !s.isSideChat && resolveProjectLabel(s) === targetProj
+    );
+    const highWater = projMain.filter((s) => s.ratio >= 0.4);
+    const picked = highWater.length > 0 ? highWater : projMain;
+    setSelectedSessionIds(picked.map((s) => s.sessionId));
+    setProjectFilter(targetProj);
+    setCollapsedProjects((prev) => ({ ...prev, [targetProj]: false }));
+    setMultiFeedback(
+      highWater.length > 0
+        ? `已选「${targetProj}」高水位会话 ${highWater.length} 个（≥40%）`
+        : `「${targetProj}」暂无 ≥40% 会话，已勾选全部 ${picked.length} 个活跃主窗`
+    );
+  }, [effectiveProjectFilter, activeProjectName, allProjectGroups, visibleSessionsPool]);
 
   const handleToggleMultiPanel = useCallback(() => {
     setMultiOpen((prev) => {
@@ -711,10 +806,13 @@ export const App: React.FC = () => {
               value={prefs.warnPct}
               onChange={(e) => {
                 const w = Number(e.target.value);
-                void updatePrefs({
-                  warnPct: w,
-                  criticalPct: Math.max(w + 5, prefs.criticalPct),
-                });
+                void updatePrefs(
+                  {
+                    warnPct: w,
+                    criticalPct: Math.max(w + 5, prefs.criticalPct),
+                  },
+                  250
+                );
               }}
             />
           </div>
@@ -729,7 +827,7 @@ export const App: React.FC = () => {
               max={98}
               step={1}
               value={prefs.criticalPct}
-              onChange={(e) => void updatePrefs({ criticalPct: Number(e.target.value) })}
+              onChange={(e) => void updatePrefs({ criticalPct: Number(e.target.value) }, 250)}
             />
           </div>
 
@@ -842,30 +940,78 @@ export const App: React.FC = () => {
               <span className="cr-model-name">{active.modelLabel}</span>
               <span className="cr-dot-sep">·</span>
               <span className="cr-limit-note">{active.limitNote}</span>
+              {active.lastOutputTokens >= 4000 && active.projectedNextTokens > active.currentTokens && (
+                <>
+                  <span className="cr-dot-sep">·</span>
+                  <span className="cr-limit-note num" title="含上一轮输出后，下一轮预计起始上下文占用">
+                    下轮 ~{fmtCompactTokens(active.projectedNextTokens)}
+                  </span>
+                </>
+              )}
             </div>
+
+            {((active.estUploadBytesPerStep ?? 0) >= 400_000 || (active.mediaCount ?? 0) > 0) && (() => {
+              const upBytes = active.estUploadBytesPerStep ?? 0;
+              const mediaCnt = active.mediaCount ?? 0;
+              const heavyUpload = upBytes >= 1_500_000 || mediaCnt >= 5;
+              const upStr =
+                upBytes >= 1024 * 1024
+                  ? `${(upBytes / (1024 * 1024)).toFixed(1)} MB`
+                  : `${Math.round(upBytes / 1024)} KB`;
+              return (
+                <div
+                  className="cr-model-meta num"
+                  style={{
+                    marginTop: -2,
+                    color: heavyUpload ? 'var(--color-warn)' : 'var(--text-muted)',
+                  }}
+                  title={
+                    heavyUpload
+                      ? '当前对话每走一步工具都会全量重传上下文与历史图片，连续 10 步预计消耗 15–30 MB 代理上传流量，建议适时 /compact-new 卸包袱'
+                      : '每次工具调用预估上传请求体积（含上下文 JSON 与历史截图 base64）'
+                  }
+                >
+                  <span>单步上传 ~{upStr}</span>
+                  {mediaCnt > 0 && (
+                    <>
+                      <span className="cr-dot-sep">·</span>
+                      <span>含 {mediaCnt} 张历史图</span>
+                    </>
+                  )}
+                  {heavyUpload && (
+                    <>
+                      <span className="cr-dot-sep">·</span>
+                      <span>建议减负省流量</span>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Action Buttons */}
             <div className="cr-actions">
-              {canAutoExecute && (
-                <button
-                  className={`cr-btn primary ${confirmCompactNew ? 'confirm' : ''} ${active.level !== 'safe' ? 'highlight' : ''}`}
-                  onClick={() => void handleTriggerCompactNew()}
-                  title={
-                    canMessage
+              <button
+                className={`cr-btn primary ${confirmCompactNew ? 'confirm' : ''} ${active.level !== 'safe' ? 'highlight' : ''}`}
+                onClick={() => void handleTriggerCompactNew()}
+                title={
+                  pinnedSessionId
+                    ? '为当前选中的指定对话生成精确预筛交棒指令（不会误压其他窗口）'
+                    : canMessage
                       ? '将当前单个对话提纯落盘并开启同项目新对话'
-                      : '后台自动提纯当前会话并开启同项目新对话'
-                  }
-                >
-                  <Sparkles size={13} />
-                  {sentCompactNew
-                    ? canMessage
-                      ? '已发交棒'
-                      : '已后台拉起'
-                    : confirmCompactNew
-                      ? '再点确认'
-                      : '单窗交棒'}
-                </button>
-              )}
+                      : canServerLaunch
+                        ? '后台自动提纯当前会话并开启同项目新对话'
+                        : '生成并复制单窗交棒指令，切回对话粘贴发送'
+                }
+              >
+                <Sparkles size={13} />
+                {sentCompactNew
+                  ? canMessage
+                    ? '已发交棒'
+                    : '已后台拉起'
+                  : confirmCompactNew
+                    ? '再点确认'
+                    : '单窗交棒'}
+              </button>
               <button
                 className={`cr-btn secondary ${multiOpen ? 'active-outline' : ''}`}
                 onClick={handleToggleMultiPanel}
@@ -899,6 +1045,15 @@ export const App: React.FC = () => {
                   已选 {selectedSessionIds.length} 窗 · ~{fmtCompactTokens(selectedTotalTokens)}
                 </span>
               </div>
+
+              <input
+                type="search"
+                className="cr-topic-input"
+                placeholder="筛选会话标题、项目或 ID…"
+                value={multiSearch}
+                onChange={(e) => setMultiSearch(e.target.value)}
+                style={{ marginBottom: 6 }}
+              />
 
               <div className="cr-proj-tabs" role="tablist" aria-label="按项目筛选">
                 <button
@@ -950,6 +1105,15 @@ export const App: React.FC = () => {
                 </div>
 
                 <div className="cr-multi-quick">
+                  <button
+                    type="button"
+                    className="cr-link-btn"
+                    onClick={handleSelectProjectHighWater}
+                    title="一键勾选当前项目下水位 ≥40% 的活跃主对话，快速 N 合 1 收口"
+                  >
+                    选本项目≥40%
+                  </button>
+                  <span className="cr-dot-sep">·</span>
                   <button type="button" className="cr-link-btn" onClick={handleSelectVisibleAll}>
                     全选当前
                   </button>

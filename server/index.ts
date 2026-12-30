@@ -11,6 +11,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   buildContextPayload,
+  buildSingleSessionSnapshot,
   getDefaultDataDir,
   savePrefs,
 } from '../shared/analyzer.js';
@@ -161,11 +162,12 @@ const TOOLS = [
   },
   {
     name: 'app_get_context',
-    description: 'App-only: poll live context window snapshot and recent sessions list.',
+    description: 'App-only: poll live context window snapshot and recent sessions list (supports activeOnly fast poll).',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string' },
+        activeOnly: { type: 'boolean' },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -271,6 +273,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       : undefined;
 
   if (name === 'open_context_ring' || name === 'app_get_context') {
+    const activeOnly = name === 'app_get_context' && args.activeOnly === true;
+    if (activeOnly) {
+      const single = buildSingleSessionSnapshot(dataDir, reqSessionId);
+      const fastPayload = {
+        generatedAt: new Date().toISOString(),
+        active: single.active,
+        prefs: single.prefs,
+        activeOnly: true,
+        canServerLaunch: getLsCredentials().ok,
+      };
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: fastPayload as unknown as Record<string, unknown>,
+      };
+    }
     const payload = {
       ...buildContextPayload(dataDir, reqSessionId),
       canServerLaunch: getLsCredentials().ok,
@@ -282,8 +299,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   if (name === 'context_status') {
+    const single = buildSingleSessionSnapshot(dataDir, reqSessionId);
     const payload = {
-      ...buildContextPayload(dataDir, reqSessionId),
+      generatedAt: new Date().toISOString(),
+      active: single.active,
+      sessions: [],
+      prefs: single.prefs,
       canServerLaunch: getLsCredentials().ok,
     };
     return {

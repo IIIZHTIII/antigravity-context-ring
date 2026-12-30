@@ -1,8 +1,32 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { formatModelName, resolveModelContextLimit } from './models.js';
+import { calibrateObservedLimit, formatModelName, resolveModelContextLimit } from './models.js';
 import { loadConversationCatalog, type CatalogEntry } from './project_catalog.js';
+
+interface CachedSnapshotEntry {
+  stamp: string;
+  snap: ContextSnapshot | null;
+}
+const snapshotCache = new Map<string, CachedSnapshotEntry>();
+const pbMetaCache = new Map<string, { mtimeMs: number; size: number; meta: { title: string | null; archived: boolean; exists: boolean } }>();
+
+function decodePbtxtMetaCached(pbtxtPath: string): { title: string | null; archived: boolean; exists: boolean } {
+  try {
+    const st = fs.statSync(pbtxtPath);
+    const cached = pbMetaCache.get(pbtxtPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.meta;
+    }
+    const base = decodePbtxtMeta(pbtxtPath);
+    const meta = { ...base, exists: true };
+    if (pbMetaCache.size > 500) pbMetaCache.clear();
+    pbMetaCache.set(pbtxtPath, { mtimeMs: st.mtimeMs, size: st.size, meta });
+    return meta;
+  } catch {
+    return { title: null, archived: false, exists: false };
+  }
+}
 import {
   DEFAULT_PREFS,
   type CompositionBreakdown,
@@ -171,11 +195,9 @@ export function inferProjectAndWorkspace(sampleText: string, title = ''): {
     const openedMatch = sampleText.match(/openedProjectRoots=\["([A-Za-z]:\\\\[^"]+)"/);
     if (openedMatch) {
       workspaceRoot = openedMatch[1].replace(/\\\\/g, '\\');
-    } else {
-      const posixMatch = sampleText.match(/"path"\s*:\s*"(\/[^"]+)"/);
-      if (posixMatch) workspaceRoot = posixMatch[1];
     }
   }
+
   if (workspaceRoot) {
     const base = path.basename(path.normalize(workspaceRoot)).trim();
     if (base && !/^[A-Za-z]:?$/.test(base)) {
@@ -215,6 +237,28 @@ function summarizeGenericLabel(obj: Record<string, unknown>): string {
   return 'tool_output';
 }
 
+function measureMediaItemBytes(item: unknown): number {
+  const FALLBACK_BASE64_BYTES = 180 * 1024;
+  if (!item || typeof item !== 'object') return FALLBACK_BASE64_BYTES;
+  const rec = item as Record<string, unknown>;
+  const uri = typeof rec.uri === 'string' ? rec.uri : typeof rec.path === 'string' ? rec.path : '';
+  if (uri) {
+    try {
+      let localPath = uri;
+      if (localPath.startsWith('file://')) {
+        localPath = decodeURIComponent(localPath.replace(/^file:\/\//i, '')).replace(/^\/([a-zA-Z]:)/, '$1');
+      }
+      const st = fs.statSync(localPath);
+      if (st.isFile() && st.size > 0) {
+        return Math.round(st.size * 1.34);
+      }
+    } catch {
+      // ignore missing file
+    }
+  }
+  return FALLBACK_BASE64_BYTES;
+}
+
 function estimateRawChars(obj: Record<string, unknown>): number {
   let chars = 0;
   if (typeof obj.content === 'string') chars += obj.content.length;
@@ -222,6 +266,18 @@ function estimateRawChars(obj: Record<string, unknown>): number {
   if (typeof obj.output === 'string') chars += obj.output.length;
   if (Array.isArray(obj.tool_calls)) {
     chars += JSON.stringify(obj.tool_calls).length;
+  }
+  // Account for embedded images/media (~1,125 tokens/image empirically ≈ 4,500 chars)
+  if (Array.isArray(obj.media) && obj.media.length > 0) {
+    chars += obj.media.length * 4500;
+  }
+  // Account for Antigravity log truncation on large tool outputs (~4,121 chars cap in transcript.jsonl)
+  if (
+    Array.isArray(obj.truncated_fields) &&
+    obj.truncated_fields.includes('content') &&
+    chars >= 3500
+  ) {
+    chars *= 4;
   }
   if (chars === 0) {
     chars = Math.min(4000, JSON.stringify(obj).length);
@@ -231,7 +287,8 @@ function estimateRawChars(obj: Record<string, unknown>): number {
 
 /**
  * Analyze a single transcript.jsonl file to compute real context window occupancy,
- * growth velocity, checkpoint history, and proportional composition since last checkpoint.
+ * growth velocity, checkpoint history, and measured-delta composition since last checkpoint.
+ * Cached in memory by transcript + pbtxt mtime/size & prefs signature for <5ms steady-state polling.
  */
 export function analyzeTranscriptFile(
   transcriptPath: string,
@@ -241,12 +298,30 @@ export function analyzeTranscriptFile(
   catalogEntry?: CatalogEntry,
   hasCatalogDb = false
 ): ContextSnapshot | null {
-  if (!fs.existsSync(transcriptPath)) return null;
-
   let stat: fs.Stats;
-  let raw = '';
   try {
     stat = fs.statSync(transcriptPath);
+  } catch {
+    return null;
+  }
+
+  const pbPath = annDir ? path.join(annDir, `${sessionId}.pbtxt`) : '';
+  const pbMeta = pbPath ? decodePbtxtMetaCached(pbPath) : { title: null, archived: false, exists: false };
+  const pbSig = pbMeta.exists ? `${pbMeta.archived ? 1 : 0}:${pbMeta.title || ''}` : 'none';
+  const catSig = catalogEntry
+    ? `${catalogEntry.projectId}|${catalogEntry.projectName}|${catalogEntry.ftsArchived ? 1 : 0}|${catalogEntry.title}`
+    : hasCatalogDb
+      ? 'nocat'
+      : 'nodb';
+  const prefsSig = `${prefs.warnPct}:${prefs.criticalPct}:${JSON.stringify(prefs.modelLimitOverrides)}`;
+  const cacheStamp = `${Math.round(stat.mtimeMs)}:${stat.size}|${pbSig}|${catSig}|${prefsSig}`;
+  const hit = snapshotCache.get(transcriptPath);
+  if (hit && hit.stamp === cacheStamp) {
+    return hit.snap;
+  }
+
+  let raw = '';
+  try {
     raw = fs.readFileSync(transcriptPath, 'utf-8');
   } catch {
     return null;
@@ -268,10 +343,16 @@ export function analyzeTranscriptFile(
   let checkpointsCount = 0;
   let lastCheckpointAt: string | null = null;
   let lastCheckpointTokens: number | null = null;
+  let trailingCheckpoint = false;
 
   let baselineAfterCheckpoint: number | null = null;
+  let segCacheReadSum = 0;
+  let segPromptSum = 0;
+  let segMediaCount = 0;
+  let segMediaBytesEst = 0;
   const trendAll: TrendPoint[] = [];
   let weightsSinceCheckpoint: RawStepWeight[] = [];
+  let pendingIntervening: RawStepWeight[] = [];
   let lastToolNameQueue: string[] = [];
 
   let hasInteractiveUser = false;
@@ -307,6 +388,7 @@ export function analyzeTranscriptFile(
     }
 
     if (type === 'USER_INPUT') {
+      trailingCheckpoint = false;
       if (source === 'USER_EXPLICIT' || source === '') {
         hasInteractiveUser = true;
       } else if (source.includes('AGENT') || source.includes('SUBAGENT')) {
@@ -320,14 +402,23 @@ export function analyzeTranscriptFile(
         const cleaned = cleanFallbackTitle(content);
         if (cleaned) fallbackTitle = cleaned;
       }
-      weightsSinceCheckpoint.push({
+      const mediaArr = Array.isArray(obj.media) ? obj.media : [];
+      const mediaCount = mediaArr.length;
+      if (mediaCount > 0) {
+        segMediaCount += mediaCount;
+        for (const item of mediaArr) segMediaBytesEst += measureMediaItemBytes(item);
+      }
+      const w: RawStepWeight = {
         stepIndex,
         kind: 'user',
-        label: '用户消息',
-        weightChars: Math.max(40, content.length),
+        label: mediaCount > 0 ? `用户消息 (+${mediaCount}图)` : '用户消息',
+        weightChars: Math.max(40, content.length + mediaCount * 4500),
         createdAt,
-      });
+      };
+      weightsSinceCheckpoint.push(w);
+      pendingIntervening.push(w);
     } else if (type === 'PLANNER_RESPONSE') {
+      trailingCheckpoint = false;
       plannerCalls += 1;
       const inTok = Math.max(0, Number(obj.input_tokens || 0));
       const cacheTok = Math.max(0, Number(obj.cache_read_tokens || 0));
@@ -338,11 +429,26 @@ export function analyzeTranscriptFile(
         lastModel = obj.model.trim();
       }
       if (promptCtx > 0) {
+        // Use ground-truth step-to-step token delta to calibrate truncated tool outputs & media
+        if (currentTokens > 0 && pendingIntervening.length > 0) {
+          const measuredNonAsstTok = Math.max(0, promptCtx - currentTokens - lastOutputTokens);
+          const rawInterSum = pendingIntervening.reduce((acc, item) => acc + item.weightChars, 0);
+          if (measuredNonAsstTok > 0 && rawInterSum > 0) {
+            const targetChars = measuredNonAsstTok * 4;
+            for (const item of pendingIntervening) {
+              item.weightChars = Math.max(40, Math.round((item.weightChars / rawInterSum) * targetChars));
+            }
+          }
+        }
+        pendingIntervening = [];
+
         prevContextTokens = currentTokens;
         currentTokens = promptCtx;
         lastInputTokens = inTok;
         lastCacheReadTokens = cacheTok;
         lastOutputTokens = outTok;
+        segCacheReadSum += cacheTok;
+        segPromptSum += promptCtx;
         if (baselineAfterCheckpoint === null) {
           baselineAfterCheckpoint = promptCtx;
         }
@@ -371,64 +477,105 @@ export function analyzeTranscriptFile(
         createdAt,
       });
     } else if (type === 'CHECKPOINT') {
+      trailingCheckpoint = true;
       checkpointsCount += 1;
       turnsSinceCheckpoint = 0;
       lastCheckpointAt = createdAt;
       const cpTok =
         Math.max(0, Number(obj.input_tokens || 0)) +
         Math.max(0, Number(obj.cache_read_tokens || 0));
-      lastCheckpointTokens = cpTok > 0 ? cpTok : currentTokens;
+      // Cap checkpoint marker at prior context peak so summary overhead doesn't distort sparkline maxY
+      const markerTokens = currentTokens > 0 ? Math.min(currentTokens, cpTok || currentTokens) : cpTok;
+      lastCheckpointTokens = markerTokens;
       baselineAfterCheckpoint = null;
+      segCacheReadSum = 0;
+      segPromptSum = 0;
+      segMediaCount = 0;
+      segMediaBytesEst = 0;
       weightsSinceCheckpoint = [];
+      pendingIntervening = [];
       lastToolNameQueue = [];
       trendAll.push({
         stepIndex,
-        tokens: lastCheckpointTokens || currentTokens,
+        tokens: markerTokens,
         isCheckpoint: true,
         createdAt,
       });
     } else if (type === 'GENERIC') {
       const toolLabel = lastToolNameQueue.shift() || summarizeGenericLabel(obj);
-      weightsSinceCheckpoint.push({
+      const mediaArr = Array.isArray(obj.media) ? obj.media : [];
+      const mediaCount = mediaArr.length;
+      if (mediaCount > 0) {
+        segMediaCount += mediaCount;
+        for (const item of mediaArr) segMediaBytesEst += measureMediaItemBytes(item);
+      }
+      const w: RawStepWeight = {
         stepIndex,
         kind: 'tool',
-        label: toolLabel,
+        label: mediaCount > 0 ? `${toolLabel} (+${mediaCount}图)` : toolLabel,
         weightChars: estimateRawChars(obj),
         createdAt,
-      });
+      };
+      weightsSinceCheckpoint.push(w);
+      pendingIntervening.push(w);
     } else if (type === 'SYSTEM_MESSAGE') {
-      weightsSinceCheckpoint.push({
+      const w: RawStepWeight = {
         stepIndex,
         kind: 'system',
         label: '系统 / 钩子注入',
         weightChars: estimateRawChars(obj),
         createdAt,
-      });
+      };
+      weightsSinceCheckpoint.push(w);
+      pendingIntervening.push(w);
     }
   }
 
-  if (plannerCalls === 0 && turns === 0) return null;
+  if (plannerCalls === 0 && turns === 0) {
+    snapshotCache.set(transcriptPath, { stamp: cacheStamp, snap: null });
+    return null;
+  }
 
-  const limitInfo = resolveModelContextLimit(lastModel, prefs.modelLimitOverrides);
+  // If the session JUST completed a compaction CHECKPOINT with no subsequent turn yet,
+  // reset displayed currentTokens to conservative post-compaction estimate instead of stale 510K peak
+  const effectiveCurrentTokens = trailingCheckpoint
+    ? Math.min(currentTokens, 36_000)
+    : currentTokens;
+
+  const baseLimitInfo = resolveModelContextLimit(lastModel, prefs.modelLimitOverrides);
+  const limitInfo = calibrateObservedLimit(baseLimitInfo, effectiveCurrentTokens, checkpointsCount);
   const contextLimit = limitInfo.limit;
-  const ratio = contextLimit > 0 ? currentTokens / contextLimit : 0;
+  const ratio = contextLimit > 0 ? effectiveCurrentTokens / contextLimit : 0;
   const pct = Math.round(ratio * 1000) / 10;
   const level = classifyLevel(pct, prefs);
-  const remainingTokens = Math.max(0, contextLimit - currentTokens);
-  const projectedNextTokens = currentTokens + lastOutputTokens;
+  const remainingTokens = Math.max(0, contextLimit - effectiveCurrentTokens);
+  const projectedNextTokens = trailingCheckpoint
+    ? effectiveCurrentTokens
+    : effectiveCurrentTokens + lastOutputTokens;
+  // Prefer segment-average cache hit rate when last call was cold (0%) to avoid transient 0% flashes
+  const lastCallCacheRate =
+    effectiveCurrentTokens > 0 ? (lastCacheReadTokens / effectiveCurrentTokens) * 100 : 0;
+  const segCacheRate = segPromptSum > 0 ? (segCacheReadSum / segPromptSum) * 100 : 0;
   const cacheHitRate =
-    currentTokens > 0 ? Math.round((lastCacheReadTokens / currentTokens) * 1000) / 10 : 0;
+    Math.round((lastCallCacheRate > 0 ? lastCallCacheRate : segCacheRate) * 10) / 10;
   const lastDeltaTokens =
-    prevContextTokens > 0 ? currentTokens - prevContextTokens : 0;
+    !trailingCheckpoint && prevContextTokens > 0 ? effectiveCurrentTokens - prevContextTokens : 0;
 
   // Estimate average token growth per user turn since last checkpoint
   let avgTokensPerTurn = 0;
-  if (turnsSinceCheckpoint >= 2 && baselineAfterCheckpoint !== null && currentTokens > baselineAfterCheckpoint) {
-    avgTokensPerTurn = Math.round((currentTokens - baselineAfterCheckpoint) / Math.max(1, turnsSinceCheckpoint - 1));
-  } else if (lastDeltaTokens > 0) {
+  if (
+    !trailingCheckpoint &&
+    turnsSinceCheckpoint >= 2 &&
+    baselineAfterCheckpoint !== null &&
+    effectiveCurrentTokens > baselineAfterCheckpoint
+  ) {
+    avgTokensPerTurn = Math.round(
+      (effectiveCurrentTokens - baselineAfterCheckpoint) / Math.max(1, turnsSinceCheckpoint - 1)
+    );
+  } else if (lastDeltaTokens > 0 && lastDeltaTokens < contextLimit * 0.25) {
     avgTokensPerTurn = lastDeltaTokens;
-  } else if (turns > 0 && currentTokens > 0) {
-    avgTokensPerTurn = Math.round(currentTokens / Math.max(1, turns));
+  } else if (turnsSinceCheckpoint > 0 && effectiveCurrentTokens > 0) {
+    avgTokensPerTurn = Math.round(effectiveCurrentTokens / Math.max(1, turnsSinceCheckpoint));
   }
 
   const estTurnsRemaining =
@@ -436,21 +583,24 @@ export function analyzeTranscriptFile(
       ? Math.max(0, Math.floor(remainingTokens / avgTokensPerTurn))
       : null;
 
-  // Compute proportional composition breakdown calibrated to currentTokens
+  // Compute proportional composition breakdown calibrated to effectiveCurrentTokens
+  // using measured baselineAfterCheckpoint for realistic systemAndBase floor
   const rawByKind = { tool: 0, assistant: 0, user: 0, system: 0 };
   for (const w of weightsSinceCheckpoint) {
     rawByKind[w.kind] += w.weightChars;
   }
   const rawSum = rawByKind.tool + rawByKind.assistant + rawByKind.user + rawByKind.system;
-  // Reserve realistic base prompt + rules/summary floor (at least 18K or 15% of currentTokens, whichever is smaller than currentTokens)
-  const baseFloor = Math.min(currentTokens, Math.max(12_000, Math.round(currentTokens * 0.14)));
-  const variablePool = Math.max(0, currentTokens - baseFloor);
+  const measuredBase =
+    baselineAfterCheckpoint !== null
+      ? Math.min(effectiveCurrentTokens, Math.max(10_000, Math.min(48_000, Math.round(baselineAfterCheckpoint * 0.85))))
+      : Math.min(effectiveCurrentTokens, Math.max(12_000, Math.round(effectiveCurrentTokens * 0.14)));
+  const variablePool = Math.max(0, effectiveCurrentTokens - measuredBase);
 
   const scale = rawSum > 0 ? variablePool / rawSum : 0;
   const toolOutputs = Math.round(rawByKind.tool * scale);
   const assistantReplies = Math.round(rawByKind.assistant * scale);
   const userMessages = Math.round(rawByKind.user * scale);
-  const systemAndBase = Math.max(0, currentTokens - toolOutputs - assistantReplies - userMessages);
+  const systemAndBase = Math.max(0, effectiveCurrentTokens - toolOutputs - assistantReplies - userMessages);
 
   const composition: CompositionBreakdown = {
     toolOutputs,
@@ -466,7 +616,7 @@ export function analyzeTranscriptFile(
     .slice(0, 5)
     .map((w) => {
       const estTokens = Math.max(50, Math.round(w.weightChars * scale));
-      const sharePct = currentTokens > 0 ? Math.round((estTokens / currentTokens) * 1000) / 10 : 0;
+      const sharePct = effectiveCurrentTokens > 0 ? Math.round((estTokens / effectiveCurrentTokens) * 1000) / 10 : 0;
       return {
         stepIndex: w.stepIndex,
         kind: w.kind,
@@ -477,29 +627,35 @@ export function analyzeTranscriptFile(
       };
     });
 
-  // Downsample trend to max 30 points while preserving every checkpoint and the latest point
+  // Downsample trend to max 30 points while genuinely preserving every checkpoint and the latest point
   const trend = downsampleTrend(trendAll, 30);
 
-  const pbMeta = annDir ? decodePbtxtMeta(path.join(annDir, `${sessionId}.pbtxt`)) : { title: null, archived: false };
   const title = pbMeta.title || catalogEntry?.title || fallbackTitle || `会话 ${sessionId.slice(0, 8)}`;
-  const isSubagent = !hasInteractiveUser && hasAgentDelegatedInput;
+  // Reliable subagent detection: headless subagents execute planner calls with 0 interactive USER_INPUT turns
+  const isSubagent = (turns === 0 && plannerCalls > 0) || (!hasInteractiveUser && hasAgentDelegatedInput);
   const isSideChat = Boolean(
-    (hasCatalogDb && !catalogEntry) ||
-      (firstStepIndex !== null && firstStepIndex > 0 && hasQuoteInput)
+    !isSubagent &&
+      ((hasCatalogDb && !catalogEntry) ||
+        (firstStepIndex !== null && firstStepIndex > 0 && hasQuoteInput))
   );
   const inferred = inferProjectAndWorkspace(sampleSignalText || raw.slice(0, 4000), title);
   const projectId = catalogEntry?.projectId || '';
   const projectName = catalogEntry?.projectName || inferred.projectHint || '未归属项目';
   const workspaceRoot = catalogEntry?.workspaceRoot || inferred.workspaceRoot;
-  const archived = Boolean(pbMeta.archived || catalogEntry?.ftsArchived || isCompactedTitle(title));
+  // .pbtxt is authoritative when present (prevents sticky stale FTS archived=1 after unarchiving)
+  const archived = Boolean(
+    (pbMeta.exists ? pbMeta.archived : Boolean(catalogEntry?.ftsArchived)) || isCompactedTitle(title)
+  );
 
-  return {
+  const estUploadBytesPerStep = Math.round(effectiveCurrentTokens * 4.2 + segMediaBytesEst);
+
+  const snap: ContextSnapshot = {
     sessionId,
     title,
     updatedAt: lastUpdatedAt,
     model: lastModel,
     modelLabel: formatModelName(lastModel),
-    currentTokens,
+    currentTokens: effectiveCurrentTokens,
     projectedNextTokens,
     lastInputTokens,
     lastCacheReadTokens,
@@ -532,13 +688,97 @@ export function analyzeTranscriptFile(
     projectName,
     projectHint: projectName,
     workspaceRoot,
+    mediaCount: segMediaCount,
+    mediaBytesEst: segMediaBytesEst,
+    estUploadBytesPerStep,
   };
+
+  if (snapshotCache.size > 240) {
+    const firstKey = snapshotCache.keys().next().value;
+    if (firstKey) snapshotCache.delete(firstKey);
+  }
+  snapshotCache.set(transcriptPath, { stamp: cacheStamp, snap });
+  return snap;
 }
 
 function downsampleTrend(points: TrendPoint[], maxPoints: number): TrendPoint[] {
   if (points.length <= maxPoints) return points;
-  const recent = points.slice(-maxPoints);
-  return recent;
+  const keepIdx = new Set<number>([0, points.length - 1]);
+  for (let i = 0; i < points.length; i++) {
+    if (points[i].isCheckpoint) {
+      keepIdx.add(i);
+      if (i + 1 < points.length) keepIdx.add(i + 1); // preserve post-compaction drop point!
+    }
+  }
+  const remaining = Math.max(0, maxPoints - keepIdx.size);
+  if (remaining > 0) {
+    const step = (points.length - 1) / (remaining + 1);
+    for (let k = 1; k <= remaining; k++) {
+      keepIdx.add(Math.min(points.length - 1, Math.round(k * step)));
+    }
+  }
+  return Array.from(keepIdx)
+    .sort((a, b) => a - b)
+    .slice(-maxPoints)
+    .map((idx) => points[idx]);
+}
+
+/**
+ * Ultra-fast single-session payload (reads only the target/latest transcript without scanning 80 sessions).
+ * Used by context_status and lightweight 3-second polling.
+ */
+export function buildSingleSessionSnapshot(
+  dataDir: string,
+  requestedSessionId?: string,
+  agyRoot?: string
+): { active: ContextSnapshot | null; prefs: ContextPrefs } {
+  const root = agyRoot || getDefaultAgyRoot();
+  const brainDir = path.join(root, 'brain');
+  const annDir = path.join(root, 'annotations');
+  const prefs = loadPrefs(dataDir);
+  if (!fs.existsSync(brainDir)) return { active: null, prefs };
+
+  const catalog = loadConversationCatalog(root);
+  const hasCatalogDb = catalog.size > 0;
+
+  if (requestedSessionId) {
+    const tPath = path.join(brainDir, requestedSessionId, '.system_generated', 'logs', 'transcript.jsonl');
+    const snap = analyzeTranscriptFile(
+      tPath,
+      requestedSessionId,
+      prefs,
+      annDir,
+      catalog.get(requestedSessionId),
+      hasCatalogDb
+    );
+    return { active: snap, prefs };
+  }
+
+  // Find latest active non-child transcript by mtime only (no JSON parse until picked!)
+  let best: { sid: string; tPath: string; mtimeMs: number } | null = null;
+  for (const entry of fs.readdirSync(brainDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const cat = catalog.get(entry.name);
+    if (cat?.isChildOrKilled) continue;
+    if (hasCatalogDb && !cat) continue;
+    const pbMeta = decodePbtxtMetaCached(path.join(annDir, `${entry.name}.pbtxt`));
+    const prelimTitle = pbMeta.title || cat?.title || '';
+    if (isCompactedTitle(prelimTitle)) continue;
+    const prelimArchived = pbMeta.exists ? pbMeta.archived : Boolean(cat?.ftsArchived);
+    if (prelimArchived) continue;
+    const tPath = path.join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+    try {
+      const st = fs.statSync(tPath);
+      if (st.size > 0 && (!best || st.mtimeMs > best.mtimeMs)) {
+        best = { sid: entry.name, tPath, mtimeMs: st.mtimeMs };
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (!best) return { active: null, prefs };
+  const snap = analyzeTranscriptFile(best.tPath, best.sid, prefs, annDir, catalog.get(best.sid), hasCatalogDb);
+  return { active: snap && !snap.isSubagent ? snap : null, prefs };
 }
 
 /**
@@ -579,10 +819,10 @@ export function buildContextPayload(
     if (cat?.isChildOrKilled && entry.name !== requestedSessionId) continue;
     const tPath = path.join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
     if (!fs.existsSync(tPath)) continue;
-    const pbMeta = decodePbtxtMeta(path.join(annDir, `${entry.name}.pbtxt`));
+    const pbMeta = decodePbtxtMetaCached(path.join(annDir, `${entry.name}.pbtxt`));
     const prelimTitle = pbMeta.title || cat?.title || '';
     if (isCompactedTitle(prelimTitle)) continue;
-    const prelimArchived = Boolean(pbMeta.archived || cat?.ftsArchived);
+    const prelimArchived = pbMeta.exists ? pbMeta.archived : Boolean(cat?.ftsArchived);
     const prelimSideChat = hasCatalogDb && !cat;
     try {
       const st = fs.statSync(tPath);

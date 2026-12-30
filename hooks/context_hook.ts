@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  analyzeTranscriptFile,
+  analyzeTranscriptFast,
   getDefaultAgyRoot,
   getDefaultDataDir,
-  loadPrefs,
-} from '../shared/analyzer.js';
+  loadPrefsFast,
+} from '../shared/analyzer_fast.js';
 import { fmtCompactTokens } from '../shared/models.js';
 import type { ContextLevel } from '../shared/types.js';
 
@@ -58,7 +58,9 @@ function saveHookState(stateFile: string, map: HookStateMap): void {
     const entries = Object.entries(map)
       .sort((a, b) => (b[1].lastUpdatedAt || '').localeCompare(a[1].lastUpdatedAt || ''))
       .slice(0, 80);
-    fs.writeFileSync(stateFile, JSON.stringify(Object.fromEntries(entries), null, 2), 'utf-8');
+    const tmp = `${stateFile}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries), null, 2), 'utf-8');
+    fs.renameSync(tmp, stateFile);
   } catch {
     // Non-fatal
   }
@@ -109,7 +111,7 @@ async function main(): Promise<void> {
   }
 
   const dataDir = getDefaultDataDir();
-  const prefs = loadPrefs(dataDir);
+  const prefs = loadPrefsFast(dataDir);
   if (prefs.hookMode === 'off') {
     process.stdout.write('{}\n');
     return;
@@ -123,8 +125,8 @@ async function main(): Promise<void> {
 
   const convId = input.conversationId || path.basename(path.resolve(tPath, '..', '..', '..'));
   const annDir = path.join(getDefaultAgyRoot(), 'annotations');
-  const snap = analyzeTranscriptFile(tPath, convId, prefs, annDir);
-  if (!snap || snap.currentTokens <= 0 || snap.archived) {
+  const snap = analyzeTranscriptFast(tPath, convId, prefs, annDir, input.modelName);
+  if (!snap || snap.currentTokens <= 0 || snap.archived || snap.isSubagent) {
     process.stdout.write('{}\n');
     return;
   }
@@ -133,36 +135,62 @@ async function main(): Promise<void> {
   const stateMap = loadHookState(stateFile);
   const prev = stateMap[convId];
 
+  // Use projectedNextTokens (input + latest reply output) for PostInvocation threshold check
+  // so heavy generation turns don't lag by 12-22%
+  const effectiveTokens = Math.max(snap.currentTokens, snap.projectedNextTokens);
+  const effectivePct =
+    snap.contextLimit > 0 ? Math.round((effectiveTokens / snap.contextLimit) * 1000) / 10 : snap.pct;
+  const effectiveLevel: ContextLevel =
+    effectivePct >= prefs.criticalPct ? 'critical' : effectivePct >= prefs.warnPct ? 'warn' : 'safe';
+  const effectiveRem = Math.max(0, snap.contextLimit - effectiveTokens);
+
   // Reset anti-spam cooldown if a compaction checkpoint happened or context dropped sharply
   const compacted =
     prev !== undefined &&
-    (snap.checkpointsCount > prev.lastCheckpointsCount || snap.pct + 15 < prev.lastNotifiedPct);
+    (snap.checkpointsCount > prev.lastCheckpointsCount || effectivePct + 15 < prev.lastNotifiedPct);
+
+  // If we dropped cleanly back into 'safe' (compaction or model upgrade), persist reset so
+  // climbing back into 'warn' later is never suppressed by stale state
+  if (effectiveLevel === 'safe' && prefs.hookMode !== 'always_compact') {
+    if (prev && (prev.lastNotifiedLevel !== 'safe' || compacted)) {
+      stateMap[convId] = {
+        lastNotifiedPct: effectivePct,
+        lastNotifiedLevel: 'safe',
+        lastNotifiedTurn: snap.turns,
+        lastCheckpointsCount: snap.checkpointsCount,
+        lastUpdatedAt: new Date().toISOString(),
+      };
+      saveHookState(stateFile, stateMap);
+    }
+    process.stdout.write('{}\n');
+    return;
+  }
 
   let shouldEmit = false;
   if (prefs.hookMode === 'always_compact') {
     // Emit at most once per user turn (avoid repeating on every tool call inside one turn)
-    if (!prev || compacted || snap.turns > prev.lastNotifiedTurn || snap.level !== prev.lastNotifiedLevel) {
+    if (!prev || compacted || snap.turns > prev.lastNotifiedTurn || effectiveLevel !== prev.lastNotifiedLevel) {
       shouldEmit = true;
     }
   } else {
     // 'threshold' mode: completely quiet below warnPct; emit smart reminders at warn/critical with cooldown
-    if (snap.level === 'critical') {
+    if (effectiveLevel === 'critical') {
       if (
         !prev ||
         compacted ||
         prev.lastNotifiedLevel !== 'critical' ||
-        snap.pct >= prev.lastNotifiedPct + 4 ||
+        effectivePct >= prev.lastNotifiedPct + 4 ||
         snap.turns >= prev.lastNotifiedTurn + 3
       ) {
         shouldEmit = true;
       }
-    } else if (snap.level === 'warn') {
+    } else if (effectiveLevel === 'warn') {
       if (
         !prev ||
         compacted ||
         prev.lastNotifiedLevel === 'none' ||
         prev.lastNotifiedLevel === 'safe' ||
-        snap.pct >= prev.lastNotifiedPct + 8 ||
+        effectivePct >= prev.lastNotifiedPct + 8 ||
         snap.turns >= prev.lastNotifiedTurn + 6
       ) {
         shouldEmit = true;
@@ -176,33 +204,33 @@ async function main(): Promise<void> {
   }
 
   stateMap[convId] = {
-    lastNotifiedPct: snap.pct,
-    lastNotifiedLevel: snap.level,
+    lastNotifiedPct: effectivePct,
+    lastNotifiedLevel: effectiveLevel,
     lastNotifiedTurn: snap.turns,
     lastCheckpointsCount: snap.checkpointsCount,
     lastUpdatedAt: new Date().toISOString(),
   };
   saveHookState(stateFile, stateMap);
 
-  const glyph = ringGlyph(snap.pct);
-  const usedStr = fmtCompactTokens(snap.currentTokens);
+  const glyph = ringGlyph(effectivePct);
+  const usedStr = fmtCompactTokens(effectiveTokens);
   const limitStr = fmtCompactTokens(snap.contextLimit);
-  const remStr = fmtCompactTokens(snap.remainingTokens);
+  const remStr = fmtCompactTokens(effectiveRem);
   const etaPart =
     snap.estTurnsRemaining !== null ? ` · 预计还剩 ~${snap.estTurnsRemaining} 轮` : '';
 
   let userMarkdown = '';
-  if (snap.level === 'critical') {
+  if (effectiveLevel === 'critical') {
     userMarkdown =
-      `> ${glyph} **上下文临界预警 ${snap.pct.toFixed(0)}%**（\`${usedStr} / ${limitStr}\`，剩余 \`${remStr}\`${etaPart}）\n` +
+      `> ${glyph} **上下文临界预警 ${effectivePct.toFixed(0)}%**（\`${usedStr} / ${limitStr}\`，剩余 \`${remStr}\`${etaPart}）\n` +
       `> 即将触及 ${snap.modelLabel} 硬上限，建议立刻执行 \`/compact\` 原位压缩，或执行 \`/compact-new\` 无损交接新对话。`;
-  } else if (snap.level === 'warn') {
+  } else if (effectiveLevel === 'warn') {
     userMarkdown =
-      `> ${glyph} **上下文水位 ${snap.pct.toFixed(0)}%**（\`${usedStr} / ${limitStr}\`，剩余 \`${remStr}\`${etaPart}）· ` +
+      `> ${glyph} **上下文水位 ${effectivePct.toFixed(0)}%**（\`${usedStr} / ${limitStr}\`，剩余 \`${remStr}\`${etaPart}）· ` +
       `建议适时使用 \`/compact\` 或 \`/compact-new\` 保持推理清晰。`;
   } else {
     // always_compact safe subtle single line
-    userMarkdown = `${glyph} 上下文 **${snap.pct.toFixed(0)}%**（\`${usedStr} / ${limitStr}\` · ${snap.modelLabel} · 缓存命中 ${snap.cacheHitRate.toFixed(0)}%）`;
+    userMarkdown = `${glyph} 上下文 **${effectivePct.toFixed(0)}%**（\`${usedStr} / ${limitStr}\` · ${snap.modelLabel} · 缓存命中 ${snap.cacheHitRate.toFixed(0)}%）`;
   }
 
   // Zero-token injection: systemMessage is empty "" so the model never reads this reminder!

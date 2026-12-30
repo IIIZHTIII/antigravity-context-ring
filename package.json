@@ -1,13 +1,13 @@
 {
   "name": "antigravity-context-ring",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "description": "Minimalist DeepSeek-Harness-style context window ring & 0-token compaction reminder plugin for Google Antigravity",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build:ui": "vite build",
-    "build:server": "esbuild server/index.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/server/index.mjs",
-    "build:hook": "esbuild hooks/context_hook.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/hooks/context_hook.mjs",
+    "build:server": "esbuild server/index.ts --bundle --platform=node --target=node24 --format=esm --external:node:sqlite --outfile=dist/server/index.mjs",
+    "build:hook": "esbuild hooks/context_hook.ts --bundle --platform=node --target=node24 --format=esm --external:node:sqlite --outfile=dist/hooks/context_hook.mjs",
     "sync:bundle": "node scripts/sync-bundle.mjs",
     "build": "npm run build:ui && npm run build:server && npm run build:hook && npm run sync:bundle",
     "deploy": "node scripts/deploy.mjs",

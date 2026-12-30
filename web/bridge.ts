@@ -29,7 +29,7 @@ export class ContextRingBridge {
 
     this.app.onhostcontextchanged = (ctx) => {
       if (ctx?.theme) {
-        applyDocumentTheme(ctx.theme);
+        // Defer document data-theme mutation to React (respects manual light/dark overrides)
         this.callbacks.onThemeChange(ctx.theme === 'dark' ? 'dark' : 'light');
       }
       if (ctx?.styles?.variables) {

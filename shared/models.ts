@@ -33,8 +33,8 @@ export function formatModelName(raw?: string): string {
 
 /**
  * Resolve the hard context window ceiling for a given model slug.
- * Empirical note: on Antigravity, Gemini 4 models trigger hard CHECKPOINT compaction
- * consistently right at 512,000 tokens (verified across local transcripts).
+ * Empirical note: on Antigravity, Gemini 4 & element-codename Gemini models
+ * (Neon, Carbon, Hydrogen, Helium) trigger hard CHECKPOINT compaction right at 512K.
  */
 export function resolveModelContextLimit(
   rawModel?: string,
@@ -56,10 +56,28 @@ export function resolveModelContextLimit(
         note: '用户自定义硬上限',
       };
     }
+    // Prefix / wildcard family override support (e.g. "gemini-helium" or "gemini-helium-*")
+    if (key) {
+      for (const [pattern, val] of Object.entries(overrides)) {
+        if (typeof val !== 'number' || val < 16_000) continue;
+        const pNorm = pattern.trim().toLowerCase().replace(/\*+$/, '');
+        if (pNorm.length >= 4 && key.startsWith(pNorm)) {
+          return {
+            limit: Math.round(val),
+            source: 'custom',
+            note: '用户自定义模型族上限',
+          };
+        }
+      }
+    }
   }
 
-  // Gemini 4 series on Antigravity: empirically observed hard CHECKPOINT wall at 512K
-  if (/^gemini[-_ ]?4\b/i.test(key)) {
+  // Gemini 4 & Antigravity element-codename series (Neon / Carbon / Hydrogen / Helium / Argon):
+  // Empirically verified hard CHECKPOINT wall at 512,000 tokens
+  if (
+    /^gemini[-_ ]?4\b/i.test(key) ||
+    /(?:^|[-_ ])(?:gemini[-_ ]?)?(?:neon|carbon|hydrogen|helium|argon)(?:$|[-_ ])/i.test(key)
+  ) {
     return {
       limit: 512_000,
       source: 'empirical_checkpoint',
@@ -67,8 +85,8 @@ export function resolveModelContextLimit(
     };
   }
 
-  // Gemini 1.5 / 2.0 / 2.5 / 3.x standard 1M window
-  if (/^gemini[-_ ]?(1\.5|2|3)/i.test(key) || key.includes('gemini')) {
+  // Gemini 1.5 / 2.0 / 2.5 / 3.x / 5.x standard 1M window
+  if (/^gemini[-_ ]?(1\.5|2|3|5)/i.test(key) || key.includes('gemini')) {
     return {
       limit: 1_000_000,
       source: 'model_hard_limit',
@@ -76,13 +94,17 @@ export function resolveModelContextLimit(
     };
   }
 
-  // Claude family
+  // Claude family: Claude 5.x (Opus/Sonnet/Fable/Mythos/Haiku 5.x) support 1M natively
   if (key.includes('claude')) {
-    if (key.includes('1m') || key.includes('[1m]')) {
+    if (
+      key.includes('1m') ||
+      key.includes('[1m]') ||
+      /claude[-_ ]?(?:opus|sonnet|fable|mythos|haiku)?[-_ ]?5(?:$|[-_.]\d*)/i.test(key)
+    ) {
       return {
         limit: 1_000_000,
         source: 'model_hard_limit',
-        note: 'Claude 1M 扩展硬上限',
+        note: 'Claude 1M 硬上限',
       };
     }
     return {
@@ -93,11 +115,11 @@ export function resolveModelContextLimit(
   }
 
   // OpenAI GPT / o-series
-  if (key.includes('gpt-4.1')) {
+  if (key.includes('gpt-4.1') || /gpt[-_ ]?5[-_.]4/i.test(key)) {
     return {
       limit: 1_000_000,
       source: 'model_hard_limit',
-      note: 'GPT-4.1 原生 1M 硬上限',
+      note: 'GPT 1M 硬上限',
     };
   }
   if (key.includes('gpt-5')) {
@@ -107,7 +129,7 @@ export function resolveModelContextLimit(
       note: 'GPT-5 原生 400K 硬上限',
     };
   }
-  if (/\b(o1|o3|o4)\b/i.test(key)) {
+  if (/(?:^|[-_ ])(o1|o3|o4)(?:$|[-_ ])/i.test(key)) {
     return {
       limit: 200_000,
       source: 'model_hard_limit',
@@ -126,6 +148,27 @@ export function resolveModelContextLimit(
     limit: 200_000,
     source: 'model_hard_limit',
     note: '默认模型硬上限 200K',
+  };
+}
+
+/**
+ * Self-calibrate ceiling if real clean usage exceeds the nominal default limit by >5%
+ * with zero compaction checkpoints (prevents false >100% alarms on future unseen models).
+ */
+export function calibrateObservedLimit(
+  info: ModelLimitInfo,
+  currentTokens: number,
+  checkpointsCount: number
+): ModelLimitInfo {
+  if (info.source === 'custom' || checkpointsCount > 0 || currentTokens <= info.limit * 1.05) {
+    return info;
+  }
+  const tiers = [256_000, 400_000, 512_000, 1_000_000, 2_000_000];
+  const nextTier = tiers.find((t) => t >= currentTokens * 1.05) ?? Math.ceil(currentTokens / 100_000) * 100_000;
+  return {
+    limit: nextTier,
+    source: 'empirical_checkpoint',
+    note: `按实测占用自动校准 ${fmtCompactTokens(nextTier)}`,
   };
 }
 

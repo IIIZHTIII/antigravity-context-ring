@@ -15,7 +15,7 @@ export interface CatalogEntry {
 
 /**
  * Decode the first workspace URI from a JSON array string (e.g. ["file:///d%3A/2026/%E4%B8%AD%E9%93%81%E8%AE%BA%E6%96%87"])
- * into a clean local filesystem path (e.g. /path/to/workspace).
+ * into a clean local filesystem path (e.g. D:\workspace\my-project).
  */
 export function decodeWorkspaceUri(uriJson: string): string | null {
   if (!uriJson || typeof uriJson !== 'string') return null;
@@ -53,53 +53,53 @@ export function decodeWorkspaceUri(uriJson: string): string | null {
   return null;
 }
 
+let catalogCache: {
+  key: string;
+  entries: Map<string, CatalogEntry>;
+} | null = null;
+
+function getDbStamp(dbPath: string): string {
+  try {
+    const st = fs.statSync(dbPath);
+    const walPath = `${dbPath}-wal`;
+    let walSig = '0:0';
+    try {
+      const wst = fs.statSync(walPath);
+      walSig = `${Math.round(wst.mtimeMs)}:${wst.size}`;
+    } catch {
+      // no wal
+    }
+    return `${dbPath}|${Math.round(st.mtimeMs)}:${st.size}|${walSig}`;
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Load authoritative conversation -> project mapping from Antigravity's local
- * conversation_summaries.db in read-only mode. Gracefully returns an empty map
- * if the database is absent, locked, or unreadable.
+ * conversation_summaries.db in read-only mode (cached by DB+WAL mtime/size, single query,
+ * busy_timeout protected). Gracefully falls back to last cached snapshot or empty map.
  */
 export function loadConversationCatalog(agyRoot: string): Map<string, CatalogEntry> {
-  const result = new Map<string, CatalogEntry>();
   const dbPath = path.join(agyRoot, 'conversation_summaries.db');
-  if (!fs.existsSync(dbPath)) return result;
+  if (!fs.existsSync(dbPath)) return new Map();
 
+  const stamp = getDbStamp(dbPath);
+  if (stamp && catalogCache && catalogCache.key === stamp) {
+    return catalogCache.entries;
+  }
+
+  const result = new Map<string, CatalogEntry>();
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-
-    // 1. Build authoritative projectId -> projectName dictionary
-    const projectNameById = new Map<string, string>();
-    const projRows = db
-      .prepare(
-        `SELECT s.project_id, MAX(f.project) AS project_name, MAX(s.workspace_uris) AS sample_uris
-         FROM conversation_summaries s
-         LEFT JOIN (
-           SELECT conversation_id, MAX(project) AS project
-           FROM conversations_fts
-           WHERE project IS NOT NULL AND project != ''
-           GROUP BY conversation_id
-         ) f ON s.conversation_id = f.conversation_id
-         GROUP BY s.project_id`
-      )
-      .all() as Record<string, unknown>[];
-
-    for (const row of projRows) {
-      const pid = String(row.project_id || '').trim();
-      if (!pid) {
-        projectNameById.set('', '未归属项目');
-        continue;
-      }
-      const ftsName = String(row.project_name || '').trim();
-      if (ftsName) {
-        projectNameById.set(pid, ftsName);
-      } else {
-        const wsPath = decodeWorkspaceUri(String(row.sample_uris || ''));
-        const base = wsPath ? path.basename(wsPath) : '';
-        projectNameById.set(pid, base || '未归属项目');
-      }
+    try {
+      db.exec('PRAGMA busy_timeout = 350;');
+    } catch {
+      // ignore
     }
 
-    // 2. Load per-conversation summary metadata
+    // Single joined scan (eliminates redundant second FTS5 full table scan)
     const convRows = db
       .prepare(
         `SELECT s.conversation_id, s.title, s.workspace_uris, s.project_id,
@@ -113,6 +113,29 @@ export function loadConversationCatalog(agyRoot: string): Map<string, CatalogEnt
          ) f ON s.conversation_id = f.conversation_id`
       )
       .all() as Record<string, unknown>[];
+
+    // Build projectId -> authoritative projectName in JS from the single result set
+    const projectNameById = new Map<string, string>();
+    const sampleUriByPid = new Map<string, string>();
+    for (const r of convRows) {
+      const pid = String(r.project_id || '').trim();
+      if (!pid) continue;
+      const ftsProj = String(r.fts_project || '').trim();
+      if (ftsProj && !projectNameById.has(pid)) {
+        projectNameById.set(pid, ftsProj);
+      }
+      const uris = String(r.workspace_uris || '').trim();
+      if (uris && !sampleUriByPid.has(pid)) {
+        sampleUriByPid.set(pid, uris);
+      }
+    }
+    for (const [pid, uris] of sampleUriByPid.entries()) {
+      if (!projectNameById.has(pid)) {
+        const wsPath = decodeWorkspaceUri(uris);
+        const base = wsPath ? path.basename(wsPath) : '';
+        if (base) projectNameById.set(pid, base);
+      }
+    }
 
     for (const r of convRows) {
       const conversationId = String(r.conversation_id || '').trim();
@@ -147,8 +170,13 @@ export function loadConversationCatalog(agyRoot: string): Map<string, CatalogEnt
         ftsArchived,
       });
     }
+
+    if (stamp && result.size > 0) {
+      catalogCache = { key: stamp, entries: result };
+    }
   } catch {
-    // Gracefully fall back to heuristic path inference if DB is missing or locked
+    // On transient SQLITE_BUSY, serve last known good cache instead of returning empty map
+    if (catalogCache) return catalogCache.entries;
   } finally {
     try {
       db?.close();

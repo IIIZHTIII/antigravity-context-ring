@@ -104,6 +104,12 @@ export interface ContextSnapshot {
   projectName?: string;
   projectHint?: string;
   workspaceRoot?: string | null;
+  /** Count of embedded images/media in active context segment since last checkpoint */
+  mediaCount?: number;
+  /** Estimated base64 upload bytes from active media attachments */
+  mediaBytesEst?: number;
+  /** Estimated total HTTP upload bytes per agent tool step (context JSON + base64 media) */
+  estUploadBytesPerStep?: number;
 }
 
 export interface MultiCompactResult {

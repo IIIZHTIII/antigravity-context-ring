@@ -177,7 +177,11 @@ function extractSingleSession(
       if (curTurn) {
         curTurn.endLine = lineNo;
         if (typeof obj.content === 'string' && obj.content.trim()) {
-          curTurn.assistantConclusion = obj.content.trim();
+          const text = obj.content.trim();
+          // Avoid letting a tiny trailing confirmation overwrite a substantive earlier conclusion
+          if (!curTurn.assistantConclusion || text.length >= 40 || text.length >= curTurn.assistantConclusion.length * 0.4) {
+            curTurn.assistantConclusion = text;
+          }
         }
         if (Array.isArray(obj.tool_calls)) {
           for (const tcRaw of obj.tool_calls) {
@@ -187,12 +191,15 @@ function extractSingleSession(
             if (
               tName === 'write_file' ||
               tName === 'edit_file' ||
+              tName === 'multi_edit_file' ||
+              tName === 'patch_file' ||
+              tName === 'apply_patch' ||
               tName === 'write_to_file' ||
               tName === 'replace_file_content' ||
               tName === 'multi_replace_file_content'
             ) {
               const args = (tc.args ?? {}) as Record<string, unknown>;
-              const p = unquoteArg(args.Path ?? args.TargetFile ?? args.path ?? args.filePath);
+              const p = unquoteArg(args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.filePath ?? args.file_path);
               if (p && !p.includes('.system_generated') && !p.includes('\\scratch\\')) {
                 globalFiles.add(p);
                 if (!curTurn.touchedFiles.includes(p)) {
@@ -240,60 +247,131 @@ function extractSingleSession(
   };
 }
 
+function sliceHeadTail(text: string, budget: number): string {
+  const flat = text.replace(/\r?\n+/g, ' ⏎ ').trim();
+  if (flat.length <= budget) return flat;
+  const headLen = Math.floor(budget * 0.45);
+  const tailLen = Math.max(40, budget - headLen - 5);
+  return `${flat.slice(0, headLen)} […] ${flat.slice(-tailLen)}`;
+}
+
 async function queryMemoryAtlasSnapshot(
-  projectName: string,
-  workspaceRoot: string | null,
+  projectNames: string[],
+  workspaceRoots: (string | null)[],
+  keywords: string[],
+  agyRoot: string,
   customDbPath?: string
 ): Promise<AtlasExistingNode[]> {
   const dbPath =
     customDbPath ||
-    path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'memory-atlas', 'memory_atlas.db');
+    path.join(agyRoot, 'plugin_data', 'memory-atlas', 'memory_atlas.db');
   if (!fs.existsSync(dbPath)) return [];
 
   const candidates = new Set<string>(['__global__']);
-  if (projectName && projectName !== '通用会话' && projectName !== '未归属项目') {
-    candidates.add(projectName);
+  for (const pn of projectNames) {
+    if (pn && pn !== '通用会话' && pn !== '未归属项目') candidates.add(pn);
   }
-  const lowerProj = projectName.toLowerCase();
-  const lowerWs = (workspaceRoot || '').toLowerCase();
-  if (lowerProj === 'antigravity' || lowerWs.includes('antigravity')) {
+  const combinedLower = [...projectNames, ...workspaceRoots.filter(Boolean)].join(' ').toLowerCase();
+  if (combinedLower.includes('antigravity')) {
     candidates.add('Antigravity');
     candidates.add('Antigravity 工具链');
   }
-  if (workspaceRoot) {
-    const wsBase = path.basename(path.normalize(workspaceRoot)).trim();
+  for (const ws of workspaceRoots) {
+    if (!ws) continue;
+    const wsBase = path.basename(path.normalize(ws)).trim();
     if (wsBase && !/^[A-Za-z]:?$/.test(wsBase)) candidates.add(wsBase);
   }
 
   const projectList = Array.from(candidates);
-  const placeholders = projectList.map(() => '?').join(', ');
+  const prefixConds = projectList.map(() => `(project = ? OR project LIKE ?)`).join(' OR ');
+  const prefixArgs: string[] = [];
+  for (const p of projectList) {
+    prefixArgs.push(p, `${p}/%`);
+  }
 
   try {
     const sqlite = await import('node:sqlite');
     const db = new sqlite.DatabaseSync(dbPath, { open: true, readOnly: true });
     try {
-      const rows = db
+      try {
+        db.exec('PRAGMA busy_timeout = 350;');
+      } catch {
+        // ignore
+      }
+      const seen = new Map<string, AtlasExistingNode>();
+      // 1. Keyword FTS5 recall from session titles & touched filenames (catches superseded/specific nodes!)
+      const kwTokens = Array.from(
+        new Set(
+          keywords
+            .join(' ')
+            .toLowerCase()
+            .match(/[a-z0-9_]{3,30}|[\u4e00-\u9fff]{2,6}/g) || []
+        )
+      ).slice(0, 10);
+      if (kwTokens.length > 0) {
+        const ftsExpr = kwTokens.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
+        try {
+          const ftsRows = db
+            .prepare(
+              `SELECT e.id, e.name, e.entity_type, e.project, e.status, e.summary
+               FROM memory_fts f
+               JOIN entities e ON e.id = f.entity_id
+               WHERE memory_fts MATCH ?
+                 AND e.status != 'archived'
+                 AND e.entity_type != 'rule'
+                 AND (${prefixConds})
+               LIMIT 10`
+            )
+            .all(ftsExpr, ...prefixArgs) as Record<string, unknown>[];
+          for (const r of ftsRows) {
+            const id = String(r.id || '');
+            if (id && !seen.has(id)) {
+              seen.set(id, {
+                id,
+                name: String(r.name || ''),
+                entityType: String(r.entity_type || 'concept'),
+                project: String(r.project || '__global__'),
+                status: String(r.status || 'active'),
+                summary: String(r.summary || ''),
+              });
+            }
+          }
+        } catch {
+          // FTS table absent or query fallback
+        }
+      }
+
+      // 2. Top project anchors & recent high-importance decisions
+      const topRows = db
         .prepare(
           `SELECT id, name, entity_type, project, status, summary
            FROM entities
            WHERE status != 'archived'
              AND entity_type != 'rule'
-             AND project IN (${placeholders})
+             AND (${prefixConds})
            ORDER BY CASE WHEN project = '__global__' THEN 1 ELSE 0 END,
                     CASE WHEN status = 'pinned' THEN 0 ELSE 1 END,
                     importance DESC, updated_at DESC
            LIMIT 18`
         )
-        .all(...projectList) as Record<string, unknown>[];
+        .all(...prefixArgs) as Record<string, unknown>[];
 
-      return rows.map((r) => ({
-        id: String(r.id || ''),
-        name: String(r.name || ''),
-        entityType: String(r.entity_type || 'concept'),
-        project: String(r.project || '__global__'),
-        status: String(r.status || 'active'),
-        summary: String(r.summary || ''),
-      }));
+      for (const r of topRows) {
+        const id = String(r.id || '');
+        if (id && !seen.has(id)) {
+          seen.set(id, {
+            id,
+            name: String(r.name || ''),
+            entityType: String(r.entity_type || 'concept'),
+            project: String(r.project || '__global__'),
+            status: String(r.status || 'active'),
+            summary: String(r.summary || ''),
+          });
+        }
+        if (seen.size >= 22) break;
+      }
+
+      return Array.from(seen.values());
     } finally {
       db.close();
     }
@@ -364,17 +442,40 @@ export async function prepareMultiCompactBundle(
 
   const syncAtlas = opts.syncMemoryAtlas !== false;
   const archiveSources = opts.archiveSources !== false;
-  const atlasNodes = syncAtlas
-    ? await queryMemoryAtlasSnapshot(inferredProject, targetWorkspace, opts.memoryAtlasDbPath)
-    : [];
-
-  const totalSourceTokens = extracted.reduce((acc, s) => acc + s.currentTokens, 0);
-  const totalTurns = extracted.reduce((acc, s) => acc + Math.max(1, s.turns.length), 0);
-  const perTurnReplyBudget = Math.max(180, Math.min(700, Math.floor(14000 / totalTurns)));
-
   const allModifiedFiles = Array.from(
     new Set(extracted.flatMap((s) => s.allTouchedFiles))
   );
+  const atlasKeywords = [
+    suggestedTopic,
+    ...extracted.map((s) => s.title),
+    ...allModifiedFiles.slice(0, 15).map((f) => path.basename(f, path.extname(f))),
+  ];
+  const atlasNodes = syncAtlas
+    ? await queryMemoryAtlasSnapshot(
+        Array.from(new Set([inferredProject, ...extracted.map((s) => s.projectName)])),
+        extracted.map((s) => s.workspaceRoot),
+        atlasKeywords,
+        root,
+        opts.memoryAtlasDbPath
+      )
+    : [];
+
+  const totalSourceTokens = extracted.reduce((acc, s) => acc + s.currentTokens, 0);
+
+  // Pre-select turns per session FIRST so budget divides by actual kept turns (not dropped turns!)
+  const selectedPerSession = extracted.map((sess) => {
+    if (sess.turns.length <= 14) return sess.turns;
+    const kept = sess.turns.filter(
+      (t, i) => i < 3 || t.touchedFiles.length > 0 || i >= sess.turns.length - 7
+    );
+    // Cap runaway file-editing turns at 26 per session (first 3 + latest 23)
+    return kept.length <= 26 ? kept : [...kept.slice(0, 3), ...kept.slice(-23)];
+  });
+  const totalSelectedTurns = Math.max(
+    1,
+    selectedPerSession.reduce((acc, arr) => acc + arr.length, 0)
+  );
+  const baseReplyBudget = Math.max(240, Math.min(900, Math.floor(16500 / totalSelectedTurns)));
 
   // Build clean, structured Markdown bundle
   const md: string[] = [];
@@ -395,6 +496,10 @@ export async function prepareMultiCompactBundle(
   );
   md.push('');
 
+  const hasFilesSec = allModifiedFiles.length > 0;
+  const timelineSecNum = hasFilesSec ? 4 : 3;
+  const indexSecNum = timelineSecNum + 1;
+
   md.push('## 2. 记忆星图（Memory Atlas）现有同项目节点对账单');
   if (!syncAtlas) {
     md.push('- 用户已关闭本次星图显式对账（交接 `.md` 落盘仍由 `PostToolUse` 钩子自动同源去重）。');
@@ -402,15 +507,15 @@ export async function prepareMultiCompactBundle(
     md.push(`- 当前项目「${inferredProject}」暂无已存活跃节点，可将本次合流的核心定论通过 \`memory_remember(mergeSimilar: true)\` 直接入库。`);
   } else {
     md.push(
-      '> 合流铁律：请对照下方星图已有节点与第 3 节按时间排序的对话演进。若较晚的会话**推翻、修改或升级**了下方某条旧结论，调用 `memory_remember` 时**必须将旧节点的精确名称填入 `supersedes: ["旧节点名称"]` 并开启 `mergeSimilar: true`**，确保旧结论自动归档不留冲突！'
+      `> 合流铁律：请对照下方星图已有节点与第 ${timelineSecNum} 节按时间排序的对话演进。若较晚的会话**推翻、修改或升级**了下方某条旧结论，调用 \`memory_remember\` 时**必须将旧节点的精确名称填入 \`supersedes: ["旧节点名称"]\` 并开启 \`mergeSimilar: true\`**，确保旧结论自动归档不留冲突！`
     );
     for (const n of atlasNodes) {
-      md.push(`- **[${n.entityType} | ${n.status}] \`${n.name}\`**：${n.summary.slice(0, 140)}`);
+      md.push(`- **[${n.entityType} | ${n.status} | ${n.project}] \`${n.name}\`**：${n.summary.slice(0, 140)}`);
     }
   }
   md.push('');
 
-  if (allModifiedFiles.length > 0) {
+  if (hasFilesSec) {
     md.push('## 3. 跨会话涉及修改/创建的关键文件汇总');
     for (const f of allModifiedFiles.slice(0, 30)) {
       md.push(`- \`${f}\``);
@@ -418,26 +523,34 @@ export async function prepareMultiCompactBundle(
     md.push('');
   }
 
-  md.push('## 4. 源会话按时间轴演进提纯（严格按旧 → 新排序，冲突时以最新序号为准！）');
+  md.push(`## ${timelineSecNum}. 源会话按时间轴演进提纯（严格按旧 → 新排序，冲突时以最新序号为准！）`);
   md.push('');
 
   extracted.forEach((sess, idx) => {
+    const isLatestSess = idx === extracted.length - 1;
     md.push(
       `### [源会话 #${idx + 1}/${extracted.length}] ${sess.title}（ID: \`${sess.sessionId}\` | 最后活跃: \`${sess.updatedAt}\` | 峰值: ~${fmtCompactTokens(sess.currentTokens)}）`
     );
     md.push(`- **原始日志路径**：\`${sess.transcriptPath.replace(/\\/g, '/')}\``);
 
-    // If a session has > 14 turns, keep first 3 + any turn that edited files + last 7 turns so key milestones are never dropped
-    const selectedTurns =
-      sess.turns.length <= 14
-        ? sess.turns
-        : sess.turns.filter(
-            (t, i) => i < 3 || t.touchedFiles.length > 0 || i >= sess.turns.length - 7
-          );
+    const selectedTurns = selectedPerSession[idx];
+    let prevTurnNum = 0;
+    let prevEndLine = 0;
+    for (let ti = 0; ti < selectedTurns.length; ti++) {
+      const t = selectedTurns[ti];
+      if (prevTurnNum > 0 && t.turnNum > prevTurnNum + 1) {
+        const omitted = t.turnNum - prevTurnNum - 1;
+        md.push(
+          `- *[… 已省略中间 ${omitted} 轮（Turn ${prevTurnNum + 1}–${t.turnNum - 1}，L${prevEndLine + 1}–L${Math.max(prevEndLine + 1, t.startLine - 1)}），如需细节请按行号回查原始日志]*`
+        );
+      }
+      prevTurnNum = t.turnNum;
+      prevEndLine = t.endLine;
 
-    for (const t of selectedTurns) {
-      const uShort = t.userText.slice(0, 220);
-      const aClean = t.assistantConclusion.replace(/\r?\n+/g, ' ⏎ ').slice(0, perTurnReplyBudget);
+      const isRecentTurn = isLatestSess && ti >= selectedTurns.length - 3;
+      const turnBudget = isRecentTurn ? Math.min(1200, Math.round(baseReplyBudget * 1.5)) : baseReplyBudget;
+      const uShort = t.userText.slice(0, 240);
+      const aClean = sliceHeadTail(t.assistantConclusion, turnBudget);
       const fNote = t.touchedFiles.length > 0 ? ` | 改动: ${t.touchedFiles.map((f) => path.basename(f)).join(', ')}` : '';
       md.push(
         `- **Turn ${t.turnNum} (\`L${t.startLine}-L${t.endLine}\`, ${t.createdAt})**${fNote}`
@@ -450,7 +563,7 @@ export async function prepareMultiCompactBundle(
     md.push('');
   });
 
-  md.push('## 5. 多源原始日志回查索引表（请原样或精炼附入最终交接 `.md` 第 6 节末尾）');
+  md.push(`## ${indexSecNum}. 多源原始日志回查索引表（请原样或精炼附入最终交接 \`.md\` 第 6 节末尾）`);
   md.push('| 顺位 | 源会话标题 | 会话 ID | 最后更新时间 | 轮数 | 原始日志路径 (`transcript.jsonl`) |');
   md.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
   extracted.forEach((sess, idx) => {

@@ -2,7 +2,7 @@
 import fs2 from "node:fs";
 import path2 from "node:path";
 
-// shared/analyzer.ts
+// shared/analyzer_fast.ts
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -36,15 +36,28 @@ function resolveModelContextLimit(rawModel, overrides) {
         note: "\u7528\u6237\u81EA\u5B9A\u4E49\u786C\u4E0A\u9650"
       };
     }
+    if (key) {
+      for (const [pattern, val] of Object.entries(overrides)) {
+        if (typeof val !== "number" || val < 16e3) continue;
+        const pNorm = pattern.trim().toLowerCase().replace(/\*+$/, "");
+        if (pNorm.length >= 4 && key.startsWith(pNorm)) {
+          return {
+            limit: Math.round(val),
+            source: "custom",
+            note: "\u7528\u6237\u81EA\u5B9A\u4E49\u6A21\u578B\u65CF\u4E0A\u9650"
+          };
+        }
+      }
+    }
   }
-  if (/^gemini[-_ ]?4\b/i.test(key)) {
+  if (/^gemini[-_ ]?4\b/i.test(key) || /(?:^|[-_ ])(?:gemini[-_ ]?)?(?:neon|carbon|hydrogen|helium|argon)(?:$|[-_ ])/i.test(key)) {
     return {
       limit: 512e3,
       source: "empirical_checkpoint",
       note: "Antigravity \u5B9E\u6D4B\u786C\u622A\u65AD\u4E0A\u9650 512K"
     };
   }
-  if (/^gemini[-_ ]?(1\.5|2|3)/i.test(key) || key.includes("gemini")) {
+  if (/^gemini[-_ ]?(1\.5|2|3|5)/i.test(key) || key.includes("gemini")) {
     return {
       limit: 1e6,
       source: "model_hard_limit",
@@ -52,11 +65,11 @@ function resolveModelContextLimit(rawModel, overrides) {
     };
   }
   if (key.includes("claude")) {
-    if (key.includes("1m") || key.includes("[1m]")) {
+    if (key.includes("1m") || key.includes("[1m]") || /claude[-_ ]?(?:opus|sonnet|fable|mythos|haiku)?[-_ ]?5(?:$|[-_.]\d*)/i.test(key)) {
       return {
         limit: 1e6,
         source: "model_hard_limit",
-        note: "Claude 1M \u6269\u5C55\u786C\u4E0A\u9650"
+        note: "Claude 1M \u786C\u4E0A\u9650"
       };
     }
     return {
@@ -65,11 +78,11 @@ function resolveModelContextLimit(rawModel, overrides) {
       note: "Claude \u539F\u751F 200K \u786C\u4E0A\u9650"
     };
   }
-  if (key.includes("gpt-4.1")) {
+  if (key.includes("gpt-4.1") || /gpt[-_ ]?5[-_.]4/i.test(key)) {
     return {
       limit: 1e6,
       source: "model_hard_limit",
-      note: "GPT-4.1 \u539F\u751F 1M \u786C\u4E0A\u9650"
+      note: "GPT 1M \u786C\u4E0A\u9650"
     };
   }
   if (key.includes("gpt-5")) {
@@ -79,7 +92,7 @@ function resolveModelContextLimit(rawModel, overrides) {
       note: "GPT-5 \u539F\u751F 400K \u786C\u4E0A\u9650"
     };
   }
-  if (/\b(o1|o3|o4)\b/i.test(key)) {
+  if (/(?:^|[-_ ])(o1|o3|o4)(?:$|[-_ ])/i.test(key)) {
     return {
       limit: 2e5,
       source: "model_hard_limit",
@@ -99,6 +112,18 @@ function resolveModelContextLimit(rawModel, overrides) {
     note: "\u9ED8\u8BA4\u6A21\u578B\u786C\u4E0A\u9650 200K"
   };
 }
+function calibrateObservedLimit(info, currentTokens, checkpointsCount) {
+  if (info.source === "custom" || checkpointsCount > 0 || currentTokens <= info.limit * 1.05) {
+    return info;
+  }
+  const tiers = [256e3, 4e5, 512e3, 1e6, 2e6];
+  const nextTier = tiers.find((t) => t >= currentTokens * 1.05) ?? Math.ceil(currentTokens / 1e5) * 1e5;
+  return {
+    limit: nextTier,
+    source: "empirical_checkpoint",
+    note: `\u6309\u5B9E\u6D4B\u5360\u7528\u81EA\u52A8\u6821\u51C6 ${fmtCompactTokens(nextTier)}`
+  };
+}
 function fmtCompactTokens(n) {
   const abs = Math.abs(n);
   const sign = n < 0 ? "-" : "";
@@ -107,9 +132,6 @@ function fmtCompactTokens(n) {
   if (abs >= 1e3) return `${sign}${(abs / 1e3).toFixed(1)}K`;
   return `${sign}${Math.round(abs)}`;
 }
-
-// shared/project_catalog.ts
-import { DatabaseSync } from "node:sqlite";
 
 // shared/types.ts
 var DEFAULT_PREFS = {
@@ -120,24 +142,24 @@ var DEFAULT_PREFS = {
   modelLimitOverrides: {}
 };
 
-// shared/analyzer.ts
+// shared/analyzer_fast.ts
 function getDefaultAgyRoot() {
   return process.env.ANTIGRAVITY_ROOT || path.join(os.homedir(), ".gemini", "antigravity");
 }
 function getDefaultDataDir() {
   return process.env.PLUGIN_DATA || path.join(getDefaultAgyRoot(), "plugin_data", "context-ring");
 }
-function loadPrefs(dataDir) {
+function clampPct(n, min, max) {
+  if (!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+function loadPrefsFast(dataDir) {
   const file = path.join(dataDir, "prefs.json");
   try {
     if (!fs.existsSync(file)) return { ...DEFAULT_PREFS, modelLimitOverrides: {} };
     const raw = JSON.parse(fs.readFileSync(file, "utf-8"));
     const warnPct = clampPct(raw.warnPct ?? DEFAULT_PREFS.warnPct, 30, 95);
-    const criticalPct = clampPct(
-      Math.max(warnPct + 5, raw.criticalPct ?? DEFAULT_PREFS.criticalPct),
-      40,
-      99
-    );
+    const criticalPct = clampPct(Math.max(warnPct + 5, raw.criticalPct ?? DEFAULT_PREFS.criticalPct), 40, 99);
     const hookMode = raw.hookMode === "always_compact" || raw.hookMode === "off" || raw.hookMode === "threshold" ? raw.hookMode : DEFAULT_PREFS.hookMode;
     const theme = raw.theme === "light" || raw.theme === "dark" || raw.theme === "auto" ? raw.theme : DEFAULT_PREFS.theme;
     const overrides = {};
@@ -154,11 +176,7 @@ function loadPrefs(dataDir) {
     return { ...DEFAULT_PREFS, modelLimitOverrides: {} };
   }
 }
-function clampPct(n, min, max) {
-  if (!Number.isFinite(n)) return min;
-  return Math.min(max, Math.max(min, Math.round(n)));
-}
-function decodePbtxtMeta(pbtxtPath) {
+function decodePbtxtFast(pbtxtPath) {
   try {
     if (!fs.existsSync(pbtxtPath)) return { title: null, archived: false };
     const raw = fs.readFileSync(pbtxtPath, "utf-8");
@@ -186,8 +204,7 @@ function decodePbtxtMeta(pbtxtPath) {
         i += 1;
       }
     }
-    const decoded = Buffer.from(bytes).toString("utf-8").trim();
-    return { title: decoded || null, archived };
+    return { title: Buffer.from(bytes).toString("utf-8").trim() || null, archived };
   } catch {
     return { title: null, archived: false };
   }
@@ -196,109 +213,36 @@ function isCompactedTitle(title) {
   if (!title) return false;
   return /[（(][^）)]*已(?:合流)?归档[）)]\s*$/.test(title.trim());
 }
-function cleanFallbackTitle(content) {
-  const stripped = content.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ").replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, " ").replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-  if (!stripped) return null;
-  if (/@\[Quote\]/i.test(stripped)) {
-    const rest = stripped.replace(/@\[Quote\]/gi, "").replace(/\s+/g, " ").trim();
-    const label = rest ? `\u5F15\u7528 \xB7 ${rest}` : "\u5F15\u7528\u8FFD\u95EE";
-    return label.slice(0, 36);
-  }
-  return stripped.length >= 2 ? stripped.slice(0, 36) : null;
-}
-function inferProjectAndWorkspace(sampleText, title = "") {
-  let workspaceRoot = null;
-  const rootJsonMatch = sampleText.match(/"path"\s*:\s*"([A-Za-z]:\\\\[^"]+)"/);
-  if (rootJsonMatch) {
-    workspaceRoot = rootJsonMatch[1].replace(/\\\\/g, "\\");
-  } else {
-    const openedMatch = sampleText.match(/openedProjectRoots=\["([A-Za-z]:\\\\[^"]+)"/);
-    if (openedMatch) {
-      workspaceRoot = openedMatch[1].replace(/\\\\/g, "\\");
-    } else {
-      const posixMatch = sampleText.match(/"path"\s*:\s*"(\/[^"]+)"/);
-      if (posixMatch) workspaceRoot = posixMatch[1];
-    }
-  }
-  if (workspaceRoot) {
-    const base = path.basename(path.normalize(workspaceRoot)).trim();
-    if (base && !/^[A-Za-z]:?$/.test(base)) {
-      return { projectHint: base, workspaceRoot };
-    }
-  }
-  if (/antigravity|context-ring|memory-atlas|compact-new/i.test(title)) {
-    return { projectHint: "Antigravity", workspaceRoot };
-  }
-  return { projectHint: "\u901A\u7528\u4F1A\u8BDD", workspaceRoot };
-}
-function classifyLevel(pct, prefs) {
-  if (pct >= prefs.criticalPct) return "critical";
-  if (pct >= prefs.warnPct) return "warn";
-  return "safe";
-}
-function summarizeGenericLabel(obj) {
-  if (typeof obj.tool_name === "string" && obj.tool_name) return obj.tool_name;
-  if (typeof obj.step_type === "string" && obj.step_type) {
-    return obj.step_type.replace(/^CORTEX_STEP_TYPE_/i, "").toLowerCase();
-  }
-  const content = typeof obj.content === "string" ? obj.content : "";
-  const m = content.match(/"?(read_file|run_command|write_file|edit_file|search_web|call_mcp_tool|invoke_subagent)"?/i);
-  if (m) return m[1];
-  const toolOut = content.match(/Tool\s+([a-zA-Z0-9_-]+)/i);
-  if (toolOut) return toolOut[1];
-  return "tool_output";
-}
-function estimateRawChars(obj) {
-  let chars = 0;
-  if (typeof obj.content === "string") chars += obj.content.length;
-  if (typeof obj.thinking === "string") chars += obj.thinking.length;
-  if (typeof obj.output === "string") chars += obj.output.length;
-  if (Array.isArray(obj.tool_calls)) {
-    chars += JSON.stringify(obj.tool_calls).length;
-  }
-  if (chars === 0) {
-    chars = Math.min(4e3, JSON.stringify(obj).length);
-  }
-  return Math.max(20, chars);
-}
-function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalogEntry, hasCatalogDb = false) {
-  if (!fs.existsSync(transcriptPath)) return null;
-  let stat;
+function analyzeTranscriptFast(transcriptPath, sessionId, prefs, annDir, fallbackModel) {
   let raw = "";
   try {
-    stat = fs.statSync(transcriptPath);
     raw = fs.readFileSync(transcriptPath, "utf-8");
   } catch {
     return null;
   }
-  let fallbackTitle = null;
-  let lastModel = "unknown";
-  let lastInputTokens = 0;
-  let lastCacheReadTokens = 0;
-  let lastOutputTokens = 0;
+  let lastModel = fallbackModel || "unknown";
   let currentTokens = 0;
   let prevContextTokens = 0;
-  let lastUpdatedAt = stat.mtime.toISOString();
+  let lastCacheReadTokens = 0;
+  let lastOutputTokens = 0;
   let turns = 0;
   let turnsSinceCheckpoint = 0;
   let plannerCalls = 0;
-  let toolCallsCount = 0;
   let checkpointsCount = 0;
-  let lastCheckpointAt = null;
-  let lastCheckpointTokens = null;
   let baselineAfterCheckpoint = null;
-  const trendAll = [];
-  let weightsSinceCheckpoint = [];
-  let lastToolNameQueue = [];
+  let trailingCheckpoint = false;
+  let segCacheReadSum = 0;
+  let segPromptSum = 0;
   let hasInteractiveUser = false;
   let hasAgentDelegatedInput = false;
-  let firstStepIndex = null;
-  let hasQuoteInput = false;
-  let sampleSignalText = "";
   const lines = raw.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (!line || !line.trim()) continue;
+    if (!line || line.length < 10) continue;
+    const isPlanner = line.includes('"PLANNER_RESPONSE"');
+    const isUser = !isPlanner && line.includes('"USER_INPUT"');
+    const isCp = !isPlanner && !isUser && line.includes('"CHECKPOINT"');
+    if (!isPlanner && !isUser && !isCp) continue;
     let obj;
     try {
       obj = JSON.parse(line);
@@ -306,219 +250,83 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
       continue;
     }
     const type = typeof obj.type === "string" ? obj.type : "";
-    const source = typeof obj.source === "string" ? obj.source : "";
-    const stepIndex = typeof obj.step_index === "number" ? obj.step_index : i;
-    if (firstStepIndex === null && typeof obj.step_index === "number") {
-      firstStepIndex = obj.step_index;
-    }
-    const createdAt = typeof obj.created_at === "string" ? obj.created_at : lastUpdatedAt;
-    if (typeof obj.created_at === "string") lastUpdatedAt = obj.created_at;
-    if (sampleSignalText.length < 3600 && typeof obj.content === "string") {
-      if (type === "USER_INPUT" || obj.content.includes("CHAT_FILE_OPENER_CONTEXT")) {
-        sampleSignalText += "\n" + obj.content.slice(0, 1200);
-      }
-    }
     if (type === "USER_INPUT") {
-      if (source === "USER_EXPLICIT" || source === "") {
-        hasInteractiveUser = true;
-      } else if (source.includes("AGENT") || source.includes("SUBAGENT")) {
-        hasAgentDelegatedInput = true;
-      }
+      trailingCheckpoint = false;
+      const source = typeof obj.source === "string" ? obj.source : "";
+      if (source === "USER_EXPLICIT" || source === "") hasInteractiveUser = true;
+      else if (source.includes("AGENT") || source.includes("SUBAGENT")) hasAgentDelegatedInput = true;
       turns += 1;
       turnsSinceCheckpoint += 1;
-      const content = typeof obj.content === "string" ? obj.content : "";
-      if (content.includes("@[Quote]")) hasQuoteInput = true;
-      if (!fallbackTitle && content) {
-        const cleaned = cleanFallbackTitle(content);
-        if (cleaned) fallbackTitle = cleaned;
-      }
-      weightsSinceCheckpoint.push({
-        stepIndex,
-        kind: "user",
-        label: "\u7528\u6237\u6D88\u606F",
-        weightChars: Math.max(40, content.length),
-        createdAt
-      });
     } else if (type === "PLANNER_RESPONSE") {
+      trailingCheckpoint = false;
       plannerCalls += 1;
+      if (typeof obj.model === "string" && obj.model.trim()) lastModel = obj.model.trim();
       const inTok = Math.max(0, Number(obj.input_tokens || 0));
       const cacheTok = Math.max(0, Number(obj.cache_read_tokens || 0));
       const outTok = Math.max(0, Number(obj.output_tokens || 0));
       const promptCtx = inTok + cacheTok;
-      if (typeof obj.model === "string" && obj.model.trim()) {
-        lastModel = obj.model.trim();
-      }
       if (promptCtx > 0) {
         prevContextTokens = currentTokens;
         currentTokens = promptCtx;
-        lastInputTokens = inTok;
         lastCacheReadTokens = cacheTok;
         lastOutputTokens = outTok;
-        if (baselineAfterCheckpoint === null) {
-          baselineAfterCheckpoint = promptCtx;
-        }
-        trendAll.push({
-          stepIndex,
-          tokens: promptCtx,
-          isCheckpoint: false,
-          createdAt
-        });
+        segCacheReadSum += cacheTok;
+        segPromptSum += promptCtx;
+        if (baselineAfterCheckpoint === null) baselineAfterCheckpoint = promptCtx;
       }
-      if (Array.isArray(obj.tool_calls)) {
-        toolCallsCount += obj.tool_calls.length;
-        for (const tc of obj.tool_calls) {
-          if (tc && typeof tc === "object" && typeof tc.name === "string") {
-            lastToolNameQueue.push(String(tc.name));
-          }
-        }
-      }
-      weightsSinceCheckpoint.push({
-        stepIndex,
-        kind: "assistant",
-        label: "\u52A9\u624B\u56DE\u590D / \u63A8\u7406",
-        weightChars: Math.max(60, outTok * 4 || estimateRawChars(obj)),
-        createdAt
-      });
     } else if (type === "CHECKPOINT") {
+      trailingCheckpoint = true;
       checkpointsCount += 1;
       turnsSinceCheckpoint = 0;
-      lastCheckpointAt = createdAt;
-      const cpTok = Math.max(0, Number(obj.input_tokens || 0)) + Math.max(0, Number(obj.cache_read_tokens || 0));
-      lastCheckpointTokens = cpTok > 0 ? cpTok : currentTokens;
       baselineAfterCheckpoint = null;
-      weightsSinceCheckpoint = [];
-      lastToolNameQueue = [];
-      trendAll.push({
-        stepIndex,
-        tokens: lastCheckpointTokens || currentTokens,
-        isCheckpoint: true,
-        createdAt
-      });
-    } else if (type === "GENERIC") {
-      const toolLabel = lastToolNameQueue.shift() || summarizeGenericLabel(obj);
-      weightsSinceCheckpoint.push({
-        stepIndex,
-        kind: "tool",
-        label: toolLabel,
-        weightChars: estimateRawChars(obj),
-        createdAt
-      });
-    } else if (type === "SYSTEM_MESSAGE") {
-      weightsSinceCheckpoint.push({
-        stepIndex,
-        kind: "system",
-        label: "\u7CFB\u7EDF / \u94A9\u5B50\u6CE8\u5165",
-        weightChars: estimateRawChars(obj),
-        createdAt
-      });
+      segCacheReadSum = 0;
+      segPromptSum = 0;
     }
   }
   if (plannerCalls === 0 && turns === 0) return null;
-  const limitInfo = resolveModelContextLimit(lastModel, prefs.modelLimitOverrides);
+  const effectiveCurrentTokens = trailingCheckpoint ? Math.min(currentTokens, 36e3) : currentTokens;
+  const baseLimitInfo = resolveModelContextLimit(lastModel, prefs.modelLimitOverrides);
+  const limitInfo = calibrateObservedLimit(baseLimitInfo, effectiveCurrentTokens, checkpointsCount);
   const contextLimit = limitInfo.limit;
-  const ratio = contextLimit > 0 ? currentTokens / contextLimit : 0;
-  const pct = Math.round(ratio * 1e3) / 10;
-  const level = classifyLevel(pct, prefs);
-  const remainingTokens = Math.max(0, contextLimit - currentTokens);
-  const projectedNextTokens = currentTokens + lastOutputTokens;
-  const cacheHitRate = currentTokens > 0 ? Math.round(lastCacheReadTokens / currentTokens * 1e3) / 10 : 0;
-  const lastDeltaTokens = prevContextTokens > 0 ? currentTokens - prevContextTokens : 0;
-  let avgTokensPerTurn = 0;
-  if (turnsSinceCheckpoint >= 2 && baselineAfterCheckpoint !== null && currentTokens > baselineAfterCheckpoint) {
-    avgTokensPerTurn = Math.round((currentTokens - baselineAfterCheckpoint) / Math.max(1, turnsSinceCheckpoint - 1));
-  } else if (lastDeltaTokens > 0) {
-    avgTokensPerTurn = lastDeltaTokens;
-  } else if (turns > 0 && currentTokens > 0) {
-    avgTokensPerTurn = Math.round(currentTokens / Math.max(1, turns));
+  const pct = contextLimit > 0 ? Math.round(effectiveCurrentTokens / contextLimit * 1e3) / 10 : 0;
+  const level = pct >= prefs.criticalPct ? "critical" : pct >= prefs.warnPct ? "warn" : "safe";
+  const remainingTokens = Math.max(0, contextLimit - effectiveCurrentTokens);
+  const projectedNextTokens = trailingCheckpoint ? effectiveCurrentTokens : effectiveCurrentTokens + lastOutputTokens;
+  const lastCallCache = effectiveCurrentTokens > 0 ? lastCacheReadTokens / effectiveCurrentTokens * 100 : 0;
+  const segCache = segPromptSum > 0 ? segCacheReadSum / segPromptSum * 100 : 0;
+  const cacheHitRate = Math.round((lastCallCache > 0 ? lastCallCache : segCache) * 10) / 10;
+  const lastDelta = !trailingCheckpoint && prevContextTokens > 0 ? effectiveCurrentTokens - prevContextTokens : 0;
+  let avgPerTurn = 0;
+  if (!trailingCheckpoint && turnsSinceCheckpoint >= 2 && baselineAfterCheckpoint !== null && effectiveCurrentTokens > baselineAfterCheckpoint) {
+    avgPerTurn = Math.round((effectiveCurrentTokens - baselineAfterCheckpoint) / Math.max(1, turnsSinceCheckpoint - 1));
+  } else if (lastDelta > 0 && lastDelta < contextLimit * 0.25) {
+    avgPerTurn = lastDelta;
+  } else if (turnsSinceCheckpoint > 0 && effectiveCurrentTokens > 0) {
+    avgPerTurn = Math.round(effectiveCurrentTokens / Math.max(1, turnsSinceCheckpoint));
   }
-  const estTurnsRemaining = avgTokensPerTurn > 200 ? Math.max(0, Math.floor(remainingTokens / avgTokensPerTurn)) : null;
-  const rawByKind = { tool: 0, assistant: 0, user: 0, system: 0 };
-  for (const w of weightsSinceCheckpoint) {
-    rawByKind[w.kind] += w.weightChars;
-  }
-  const rawSum = rawByKind.tool + rawByKind.assistant + rawByKind.user + rawByKind.system;
-  const baseFloor = Math.min(currentTokens, Math.max(12e3, Math.round(currentTokens * 0.14)));
-  const variablePool = Math.max(0, currentTokens - baseFloor);
-  const scale = rawSum > 0 ? variablePool / rawSum : 0;
-  const toolOutputs = Math.round(rawByKind.tool * scale);
-  const assistantReplies = Math.round(rawByKind.assistant * scale);
-  const userMessages = Math.round(rawByKind.user * scale);
-  const systemAndBase = Math.max(0, currentTokens - toolOutputs - assistantReplies - userMessages);
-  const composition = {
-    toolOutputs,
-    assistantReplies,
-    userMessages,
-    systemAndBase
-  };
-  const heavySteps = weightsSinceCheckpoint.filter((w) => w.kind === "tool" || w.kind === "user" || w.kind === "assistant").sort((a, b) => b.weightChars - a.weightChars).slice(0, 5).map((w) => {
-    const estTokens = Math.max(50, Math.round(w.weightChars * scale));
-    const sharePct = currentTokens > 0 ? Math.round(estTokens / currentTokens * 1e3) / 10 : 0;
-    return {
-      stepIndex: w.stepIndex,
-      kind: w.kind,
-      label: w.label,
-      estTokens,
-      sharePct,
-      createdAt: w.createdAt
-    };
-  });
-  const trend = downsampleTrend(trendAll, 30);
-  const pbMeta = annDir ? decodePbtxtMeta(path.join(annDir, `${sessionId}.pbtxt`)) : { title: null, archived: false };
-  const title = pbMeta.title || catalogEntry?.title || fallbackTitle || `\u4F1A\u8BDD ${sessionId.slice(0, 8)}`;
-  const isSubagent = !hasInteractiveUser && hasAgentDelegatedInput;
-  const isSideChat = Boolean(
-    hasCatalogDb && !catalogEntry || firstStepIndex !== null && firstStepIndex > 0 && hasQuoteInput
-  );
-  const inferred = inferProjectAndWorkspace(sampleSignalText || raw.slice(0, 4e3), title);
-  const projectId = catalogEntry?.projectId || "";
-  const projectName = catalogEntry?.projectName || inferred.projectHint || "\u672A\u5F52\u5C5E\u9879\u76EE";
-  const workspaceRoot = catalogEntry?.workspaceRoot || inferred.workspaceRoot;
-  const archived = Boolean(pbMeta.archived || catalogEntry?.ftsArchived || isCompactedTitle(title));
+  const estTurnsRemaining = avgPerTurn > 200 ? Math.max(0, Math.floor(remainingTokens / avgPerTurn)) : null;
+  const pbMeta = annDir ? decodePbtxtFast(path.join(annDir, `${sessionId}.pbtxt`)) : { title: null, archived: false };
+  const title = pbMeta.title || `\u4F1A\u8BDD ${sessionId.slice(0, 8)}`;
+  const archived = Boolean(pbMeta.archived || isCompactedTitle(title));
+  const isSubagent = turns === 0 && plannerCalls > 0 || !hasInteractiveUser && hasAgentDelegatedInput;
   return {
     sessionId,
     title,
-    updatedAt: lastUpdatedAt,
     model: lastModel,
     modelLabel: formatModelName(lastModel),
-    currentTokens,
+    currentTokens: effectiveCurrentTokens,
     projectedNextTokens,
-    lastInputTokens,
-    lastCacheReadTokens,
-    lastOutputTokens,
-    cacheHitRate,
     contextLimit,
-    limitSource: limitInfo.source,
-    limitNote: limitInfo.note,
-    ratio,
     pct,
     remainingTokens,
     level,
     turns,
-    turnsSinceCheckpoint,
-    plannerCalls,
-    toolCallsCount,
     checkpointsCount,
-    lastCheckpointAt,
-    lastCheckpointTokens,
-    avgTokensPerTurn,
-    lastDeltaTokens,
+    cacheHitRate,
     estTurnsRemaining,
-    composition,
-    heavySteps,
-    trend,
     archived,
-    isSubagent,
-    isSideChat,
-    projectId,
-    projectName,
-    projectHint: projectName,
-    workspaceRoot
+    isSubagent
   };
-}
-function downsampleTrend(points, maxPoints) {
-  if (points.length <= maxPoints) return points;
-  const recent = points.slice(-maxPoints);
-  return recent;
 }
 
 // hooks/context_hook.ts
@@ -545,7 +353,9 @@ function saveHookState(stateFile, map) {
   try {
     fs2.mkdirSync(path2.dirname(stateFile), { recursive: true });
     const entries = Object.entries(map).sort((a, b) => (b[1].lastUpdatedAt || "").localeCompare(a[1].lastUpdatedAt || "")).slice(0, 80);
-    fs2.writeFileSync(stateFile, JSON.stringify(Object.fromEntries(entries), null, 2), "utf-8");
+    const tmp = `${stateFile}.tmp.${process.pid}`;
+    fs2.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries), null, 2), "utf-8");
+    fs2.renameSync(tmp, stateFile);
   } catch {
   }
 }
@@ -587,7 +397,7 @@ async function main() {
     return;
   }
   const dataDir = getDefaultDataDir();
-  const prefs = loadPrefs(dataDir);
+  const prefs = loadPrefsFast(dataDir);
   if (prefs.hookMode === "off") {
     process.stdout.write("{}\n");
     return;
@@ -599,27 +409,45 @@ async function main() {
   }
   const convId = input.conversationId || path2.basename(path2.resolve(tPath, "..", "..", ".."));
   const annDir = path2.join(getDefaultAgyRoot(), "annotations");
-  const snap = analyzeTranscriptFile(tPath, convId, prefs, annDir);
-  if (!snap || snap.currentTokens <= 0 || snap.archived) {
+  const snap = analyzeTranscriptFast(tPath, convId, prefs, annDir, input.modelName);
+  if (!snap || snap.currentTokens <= 0 || snap.archived || snap.isSubagent) {
     process.stdout.write("{}\n");
     return;
   }
   const stateFile = path2.join(dataDir, "hook_state.json");
   const stateMap = loadHookState(stateFile);
   const prev = stateMap[convId];
-  const compacted = prev !== void 0 && (snap.checkpointsCount > prev.lastCheckpointsCount || snap.pct + 15 < prev.lastNotifiedPct);
+  const effectiveTokens = Math.max(snap.currentTokens, snap.projectedNextTokens);
+  const effectivePct = snap.contextLimit > 0 ? Math.round(effectiveTokens / snap.contextLimit * 1e3) / 10 : snap.pct;
+  const effectiveLevel = effectivePct >= prefs.criticalPct ? "critical" : effectivePct >= prefs.warnPct ? "warn" : "safe";
+  const effectiveRem = Math.max(0, snap.contextLimit - effectiveTokens);
+  const compacted = prev !== void 0 && (snap.checkpointsCount > prev.lastCheckpointsCount || effectivePct + 15 < prev.lastNotifiedPct);
+  if (effectiveLevel === "safe" && prefs.hookMode !== "always_compact") {
+    if (prev && (prev.lastNotifiedLevel !== "safe" || compacted)) {
+      stateMap[convId] = {
+        lastNotifiedPct: effectivePct,
+        lastNotifiedLevel: "safe",
+        lastNotifiedTurn: snap.turns,
+        lastCheckpointsCount: snap.checkpointsCount,
+        lastUpdatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      saveHookState(stateFile, stateMap);
+    }
+    process.stdout.write("{}\n");
+    return;
+  }
   let shouldEmit = false;
   if (prefs.hookMode === "always_compact") {
-    if (!prev || compacted || snap.turns > prev.lastNotifiedTurn || snap.level !== prev.lastNotifiedLevel) {
+    if (!prev || compacted || snap.turns > prev.lastNotifiedTurn || effectiveLevel !== prev.lastNotifiedLevel) {
       shouldEmit = true;
     }
   } else {
-    if (snap.level === "critical") {
-      if (!prev || compacted || prev.lastNotifiedLevel !== "critical" || snap.pct >= prev.lastNotifiedPct + 4 || snap.turns >= prev.lastNotifiedTurn + 3) {
+    if (effectiveLevel === "critical") {
+      if (!prev || compacted || prev.lastNotifiedLevel !== "critical" || effectivePct >= prev.lastNotifiedPct + 4 || snap.turns >= prev.lastNotifiedTurn + 3) {
         shouldEmit = true;
       }
-    } else if (snap.level === "warn") {
-      if (!prev || compacted || prev.lastNotifiedLevel === "none" || prev.lastNotifiedLevel === "safe" || snap.pct >= prev.lastNotifiedPct + 8 || snap.turns >= prev.lastNotifiedTurn + 6) {
+    } else if (effectiveLevel === "warn") {
+      if (!prev || compacted || prev.lastNotifiedLevel === "none" || prev.lastNotifiedLevel === "safe" || effectivePct >= prev.lastNotifiedPct + 8 || snap.turns >= prev.lastNotifiedTurn + 6) {
         shouldEmit = true;
       }
     }
@@ -629,26 +457,26 @@ async function main() {
     return;
   }
   stateMap[convId] = {
-    lastNotifiedPct: snap.pct,
-    lastNotifiedLevel: snap.level,
+    lastNotifiedPct: effectivePct,
+    lastNotifiedLevel: effectiveLevel,
     lastNotifiedTurn: snap.turns,
     lastCheckpointsCount: snap.checkpointsCount,
     lastUpdatedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
   saveHookState(stateFile, stateMap);
-  const glyph = ringGlyph(snap.pct);
-  const usedStr = fmtCompactTokens(snap.currentTokens);
+  const glyph = ringGlyph(effectivePct);
+  const usedStr = fmtCompactTokens(effectiveTokens);
   const limitStr = fmtCompactTokens(snap.contextLimit);
-  const remStr = fmtCompactTokens(snap.remainingTokens);
+  const remStr = fmtCompactTokens(effectiveRem);
   const etaPart = snap.estTurnsRemaining !== null ? ` \xB7 \u9884\u8BA1\u8FD8\u5269 ~${snap.estTurnsRemaining} \u8F6E` : "";
   let userMarkdown = "";
-  if (snap.level === "critical") {
-    userMarkdown = `> ${glyph} **\u4E0A\u4E0B\u6587\u4E34\u754C\u9884\u8B66 ${snap.pct.toFixed(0)}%**\uFF08\`${usedStr} / ${limitStr}\`\uFF0C\u5269\u4F59 \`${remStr}\`${etaPart}\uFF09
+  if (effectiveLevel === "critical") {
+    userMarkdown = `> ${glyph} **\u4E0A\u4E0B\u6587\u4E34\u754C\u9884\u8B66 ${effectivePct.toFixed(0)}%**\uFF08\`${usedStr} / ${limitStr}\`\uFF0C\u5269\u4F59 \`${remStr}\`${etaPart}\uFF09
 > \u5373\u5C06\u89E6\u53CA ${snap.modelLabel} \u786C\u4E0A\u9650\uFF0C\u5EFA\u8BAE\u7ACB\u523B\u6267\u884C \`/compact\` \u539F\u4F4D\u538B\u7F29\uFF0C\u6216\u6267\u884C \`/compact-new\` \u65E0\u635F\u4EA4\u63A5\u65B0\u5BF9\u8BDD\u3002`;
-  } else if (snap.level === "warn") {
-    userMarkdown = `> ${glyph} **\u4E0A\u4E0B\u6587\u6C34\u4F4D ${snap.pct.toFixed(0)}%**\uFF08\`${usedStr} / ${limitStr}\`\uFF0C\u5269\u4F59 \`${remStr}\`${etaPart}\uFF09\xB7 \u5EFA\u8BAE\u9002\u65F6\u4F7F\u7528 \`/compact\` \u6216 \`/compact-new\` \u4FDD\u6301\u63A8\u7406\u6E05\u6670\u3002`;
+  } else if (effectiveLevel === "warn") {
+    userMarkdown = `> ${glyph} **\u4E0A\u4E0B\u6587\u6C34\u4F4D ${effectivePct.toFixed(0)}%**\uFF08\`${usedStr} / ${limitStr}\`\uFF0C\u5269\u4F59 \`${remStr}\`${etaPart}\uFF09\xB7 \u5EFA\u8BAE\u9002\u65F6\u4F7F\u7528 \`/compact\` \u6216 \`/compact-new\` \u4FDD\u6301\u63A8\u7406\u6E05\u6670\u3002`;
   } else {
-    userMarkdown = `${glyph} \u4E0A\u4E0B\u6587 **${snap.pct.toFixed(0)}%**\uFF08\`${usedStr} / ${limitStr}\` \xB7 ${snap.modelLabel} \xB7 \u7F13\u5B58\u547D\u4E2D ${snap.cacheHitRate.toFixed(0)}%\uFF09`;
+    userMarkdown = `${glyph} \u4E0A\u4E0B\u6587 **${effectivePct.toFixed(0)}%**\uFF08\`${usedStr} / ${limitStr}\` \xB7 ${snap.modelLabel} \xB7 \u7F13\u5B58\u547D\u4E2D ${snap.cacheHitRate.toFixed(0)}%\uFF09`;
   }
   const out = {
     injectSteps: [

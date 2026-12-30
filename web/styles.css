@@ -79,6 +79,13 @@ body {
   gap: 11px;
 }
 
+@media (min-width: 780px) {
+  .cr-root {
+    max-width: 720px;
+    padding: 18px 24px 26px;
+  }
+}
+
 /* Header */
 .cr-header {
   display: flex;

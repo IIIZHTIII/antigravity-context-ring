@@ -68,6 +68,12 @@ npm run deploy     # Deploys clean runtime files to ~/.gemini/config/plugins/con
 
 ## Changelog
 
+### v1.2.0 (2026-12-30)
+- **Massive Polling Speedup & Zero-SQLite Fast Hook**: Added `busy_timeout`, single-pass SQL scan, and DB/WAL caching in `project_catalog.ts`, `mtime/size` snapshot caching in `analyzer.ts`, lightweight `activeOnly` polling, and debounced slider updates; split out zero-SQLite `shared/analyzer_fast.ts` for ultra-fast `PostInvocation` hook execution.
+- **Accurate Model Limits & Token Breakdown**: Calibrated latest Gemini / Claude model context limits with prefix overrides and auto-calibration; upgraded token breakdown to incremental `PLANNER_RESPONSE` deltas + media payload awareness while preserving historical checkpoint curves.
+- **Upload Traffic Hints & Safety Fixes**: Added per-step upload payload estimation and historical screenshot bloat warnings, one-click "Select project ≥40%" in multi-compact, atomic `hook_state.json` writes, accurate sub-agent filtering (`turns === 0 && plannerCalls > 0`), and fixed pinned-session targeting on single-session handover.
+- **Smarter Multi-Compact Budgets**: Allocates per-turn character budgets with head+tail truncation markers and FTS5 Memory Atlas reconciliation in `shared/multi_compact.ts`.
+
 ### v1.1.0 (2026-12-29)
 - **Multi-Session Merge**: Added `app_prepare_multi_compact`, `shared/multi_compact.ts`, `shared/project_catalog.ts`, and a CLI bundle script to merge multiple sessions chronologically with optional Memory Atlas reconciliation.
 - **Sub-session & Side-Chat Isolation**: Automatically filters `run_workflow` worker sub-sessions and isolates quote-forked side chats into their own pool with project grouping.

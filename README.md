@@ -68,6 +68,12 @@ npm run deploy     # 部署精简运行文件到 ~/.gemini/config/plugins/contex
 
 ## 更新日志
 
+### v1.2.0 (2026-12-30)
+- **百倍轮询提速与零 SQLite 极速钩子**：`project_catalog.ts` 新增 `busy_timeout`、单次 SQL 扫描与 DB/WAL 缓存，`analyzer.ts` 引入 `mtime/size` 快照缓存，拆分 `activeOnly` 轻量轮询与滑块防抖并发锁；新增无 SQLite 依赖的 `shared/analyzer_fast.ts`，大幅瘦身并加速 `PostInvocation` 钩子。
+- **模型上限纠偏与构成拆解校准**：完善 Gemini / Claude 5 等最新模型上下文窗口上限与前缀覆盖、无 checkpoint 自动校准；改用相邻 `PLANNER_RESPONSE` 实测增量与多媒体负载精准拆解构成，真实保留历史 checkpoint 曲线。
+- **上传流量预警与交互修复**：新增单步预估上传流量与历史截图累赘提示、多窗合流「选本项目 ≥40%」一键快选；修复钉住其他会话点击「单窗交棒」误压当前窗的隐患，精准过滤无轮次子智能体会话并采用原子写 `hook_state.json`。
+- **更稳健的多窗合流预算**：`multi_compact.ts` 改按保留轮数分配字符预算并采用头尾双截断保留省略标记，联动 Memory Atlas FTS5 智能对账。
+
 ### v1.1.0 (2026-12-29)
 - **多窗合流压缩（Multi-Session Merge）**：新增 `app_prepare_multi_compact` 工具、`shared/multi_compact.ts`、`shared/project_catalog.ts` 与 CLI 预筛脚本，支持在侧边栏勾选多个对话按时间轴合并预筛，并联动 Memory Atlas 对账去重。
 - **子会话与侧边追问双隔离**：自动过滤 `run_workflow` 子会话，并将划词引用侧边追问隔离至独立池，按项目分组展示更清晰。

@@ -17076,15 +17076,28 @@ function resolveModelContextLimit(rawModel, overrides) {
         note: "\u7528\u6237\u81EA\u5B9A\u4E49\u786C\u4E0A\u9650"
       };
     }
+    if (key) {
+      for (const [pattern, val] of Object.entries(overrides)) {
+        if (typeof val !== "number" || val < 16e3) continue;
+        const pNorm = pattern.trim().toLowerCase().replace(/\*+$/, "");
+        if (pNorm.length >= 4 && key.startsWith(pNorm)) {
+          return {
+            limit: Math.round(val),
+            source: "custom",
+            note: "\u7528\u6237\u81EA\u5B9A\u4E49\u6A21\u578B\u65CF\u4E0A\u9650"
+          };
+        }
+      }
+    }
   }
-  if (/^gemini[-_ ]?4\b/i.test(key)) {
+  if (/^gemini[-_ ]?4\b/i.test(key) || /(?:^|[-_ ])(?:gemini[-_ ]?)?(?:neon|carbon|hydrogen|helium|argon)(?:$|[-_ ])/i.test(key)) {
     return {
       limit: 512e3,
       source: "empirical_checkpoint",
       note: "Antigravity \u5B9E\u6D4B\u786C\u622A\u65AD\u4E0A\u9650 512K"
     };
   }
-  if (/^gemini[-_ ]?(1\.5|2|3)/i.test(key) || key.includes("gemini")) {
+  if (/^gemini[-_ ]?(1\.5|2|3|5)/i.test(key) || key.includes("gemini")) {
     return {
       limit: 1e6,
       source: "model_hard_limit",
@@ -17092,11 +17105,11 @@ function resolveModelContextLimit(rawModel, overrides) {
     };
   }
   if (key.includes("claude")) {
-    if (key.includes("1m") || key.includes("[1m]")) {
+    if (key.includes("1m") || key.includes("[1m]") || /claude[-_ ]?(?:opus|sonnet|fable|mythos|haiku)?[-_ ]?5(?:$|[-_.]\d*)/i.test(key)) {
       return {
         limit: 1e6,
         source: "model_hard_limit",
-        note: "Claude 1M \u6269\u5C55\u786C\u4E0A\u9650"
+        note: "Claude 1M \u786C\u4E0A\u9650"
       };
     }
     return {
@@ -17105,11 +17118,11 @@ function resolveModelContextLimit(rawModel, overrides) {
       note: "Claude \u539F\u751F 200K \u786C\u4E0A\u9650"
     };
   }
-  if (key.includes("gpt-4.1")) {
+  if (key.includes("gpt-4.1") || /gpt[-_ ]?5[-_.]4/i.test(key)) {
     return {
       limit: 1e6,
       source: "model_hard_limit",
-      note: "GPT-4.1 \u539F\u751F 1M \u786C\u4E0A\u9650"
+      note: "GPT 1M \u786C\u4E0A\u9650"
     };
   }
   if (key.includes("gpt-5")) {
@@ -17119,7 +17132,7 @@ function resolveModelContextLimit(rawModel, overrides) {
       note: "GPT-5 \u539F\u751F 400K \u786C\u4E0A\u9650"
     };
   }
-  if (/\b(o1|o3|o4)\b/i.test(key)) {
+  if (/(?:^|[-_ ])(o1|o3|o4)(?:$|[-_ ])/i.test(key)) {
     return {
       limit: 2e5,
       source: "model_hard_limit",
@@ -17137,6 +17150,18 @@ function resolveModelContextLimit(rawModel, overrides) {
     limit: 2e5,
     source: "model_hard_limit",
     note: "\u9ED8\u8BA4\u6A21\u578B\u786C\u4E0A\u9650 200K"
+  };
+}
+function calibrateObservedLimit(info, currentTokens, checkpointsCount) {
+  if (info.source === "custom" || checkpointsCount > 0 || currentTokens <= info.limit * 1.05) {
+    return info;
+  }
+  const tiers = [256e3, 4e5, 512e3, 1e6, 2e6];
+  const nextTier = tiers.find((t) => t >= currentTokens * 1.05) ?? Math.ceil(currentTokens / 1e5) * 1e5;
+  return {
+    limit: nextTier,
+    source: "empirical_checkpoint",
+    note: `\u6309\u5B9E\u6D4B\u5360\u7528\u81EA\u52A8\u6821\u51C6 ${fmtCompactTokens(nextTier)}`
   };
 }
 function fmtCompactTokens(n) {
@@ -17187,39 +17212,36 @@ function decodeWorkspaceUri(uriJson) {
   }
   return null;
 }
+var catalogCache = null;
+function getDbStamp(dbPath) {
+  try {
+    const st = fs.statSync(dbPath);
+    const walPath = `${dbPath}-wal`;
+    let walSig = "0:0";
+    try {
+      const wst = fs.statSync(walPath);
+      walSig = `${Math.round(wst.mtimeMs)}:${wst.size}`;
+    } catch {
+    }
+    return `${dbPath}|${Math.round(st.mtimeMs)}:${st.size}|${walSig}`;
+  } catch {
+    return "";
+  }
+}
 function loadConversationCatalog(agyRoot) {
-  const result = /* @__PURE__ */ new Map();
   const dbPath = path.join(agyRoot, "conversation_summaries.db");
-  if (!fs.existsSync(dbPath)) return result;
+  if (!fs.existsSync(dbPath)) return /* @__PURE__ */ new Map();
+  const stamp = getDbStamp(dbPath);
+  if (stamp && catalogCache && catalogCache.key === stamp) {
+    return catalogCache.entries;
+  }
+  const result = /* @__PURE__ */ new Map();
   let db = null;
   try {
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    const projectNameById = /* @__PURE__ */ new Map();
-    const projRows = db.prepare(
-      `SELECT s.project_id, MAX(f.project) AS project_name, MAX(s.workspace_uris) AS sample_uris
-         FROM conversation_summaries s
-         LEFT JOIN (
-           SELECT conversation_id, MAX(project) AS project
-           FROM conversations_fts
-           WHERE project IS NOT NULL AND project != ''
-           GROUP BY conversation_id
-         ) f ON s.conversation_id = f.conversation_id
-         GROUP BY s.project_id`
-    ).all();
-    for (const row of projRows) {
-      const pid = String(row.project_id || "").trim();
-      if (!pid) {
-        projectNameById.set("", "\u672A\u5F52\u5C5E\u9879\u76EE");
-        continue;
-      }
-      const ftsName = String(row.project_name || "").trim();
-      if (ftsName) {
-        projectNameById.set(pid, ftsName);
-      } else {
-        const wsPath = decodeWorkspaceUri(String(row.sample_uris || ""));
-        const base = wsPath ? path.basename(wsPath) : "";
-        projectNameById.set(pid, base || "\u672A\u5F52\u5C5E\u9879\u76EE");
-      }
+    try {
+      db.exec("PRAGMA busy_timeout = 350;");
+    } catch {
     }
     const convRows = db.prepare(
       `SELECT s.conversation_id, s.title, s.workspace_uris, s.project_id,
@@ -17232,6 +17254,27 @@ function loadConversationCatalog(agyRoot) {
            GROUP BY conversation_id
          ) f ON s.conversation_id = f.conversation_id`
     ).all();
+    const projectNameById = /* @__PURE__ */ new Map();
+    const sampleUriByPid = /* @__PURE__ */ new Map();
+    for (const r of convRows) {
+      const pid = String(r.project_id || "").trim();
+      if (!pid) continue;
+      const ftsProj = String(r.fts_project || "").trim();
+      if (ftsProj && !projectNameById.has(pid)) {
+        projectNameById.set(pid, ftsProj);
+      }
+      const uris = String(r.workspace_uris || "").trim();
+      if (uris && !sampleUriByPid.has(pid)) {
+        sampleUriByPid.set(pid, uris);
+      }
+    }
+    for (const [pid, uris] of sampleUriByPid.entries()) {
+      if (!projectNameById.has(pid)) {
+        const wsPath = decodeWorkspaceUri(uris);
+        const base = wsPath ? path.basename(wsPath) : "";
+        if (base) projectNameById.set(pid, base);
+      }
+    }
     for (const r of convRows) {
       const conversationId = String(r.conversation_id || "").trim();
       if (!conversationId) continue;
@@ -17262,7 +17305,11 @@ function loadConversationCatalog(agyRoot) {
         ftsArchived
       });
     }
+    if (stamp && result.size > 0) {
+      catalogCache = { key: stamp, entries: result };
+    }
   } catch {
+    if (catalogCache) return catalogCache.entries;
   } finally {
     try {
       db?.close();
@@ -17282,6 +17329,24 @@ var DEFAULT_PREFS = {
 };
 
 // shared/analyzer.ts
+var snapshotCache = /* @__PURE__ */ new Map();
+var pbMetaCache = /* @__PURE__ */ new Map();
+function decodePbtxtMetaCached(pbtxtPath) {
+  try {
+    const st = fs2.statSync(pbtxtPath);
+    const cached2 = pbMetaCache.get(pbtxtPath);
+    if (cached2 && cached2.mtimeMs === st.mtimeMs && cached2.size === st.size) {
+      return cached2.meta;
+    }
+    const base = decodePbtxtMeta(pbtxtPath);
+    const meta2 = { ...base, exists: true };
+    if (pbMetaCache.size > 500) pbMetaCache.clear();
+    pbMetaCache.set(pbtxtPath, { mtimeMs: st.mtimeMs, size: st.size, meta: meta2 });
+    return meta2;
+  } catch {
+    return { title: null, archived: false, exists: false };
+  }
+}
 function getDefaultAgyRoot() {
   return process.env.ANTIGRAVITY_ROOT || path2.join(os.homedir(), ".gemini", "antigravity");
 }
@@ -17396,9 +17461,6 @@ function inferProjectAndWorkspace(sampleText, title = "") {
     const openedMatch = sampleText.match(/openedProjectRoots=\["([A-Za-z]:\\\\[^"]+)"/);
     if (openedMatch) {
       workspaceRoot = openedMatch[1].replace(/\\\\/g, "\\");
-    } else {
-      const posixMatch = sampleText.match(/"path"\s*:\s*"(\/[^"]+)"/);
-      if (posixMatch) workspaceRoot = posixMatch[1];
     }
   }
   if (workspaceRoot) {
@@ -17429,6 +17491,26 @@ function summarizeGenericLabel(obj) {
   if (toolOut) return toolOut[1];
   return "tool_output";
 }
+function measureMediaItemBytes(item) {
+  const FALLBACK_BASE64_BYTES = 180 * 1024;
+  if (!item || typeof item !== "object") return FALLBACK_BASE64_BYTES;
+  const rec = item;
+  const uri = typeof rec.uri === "string" ? rec.uri : typeof rec.path === "string" ? rec.path : "";
+  if (uri) {
+    try {
+      let localPath = uri;
+      if (localPath.startsWith("file://")) {
+        localPath = decodeURIComponent(localPath.replace(/^file:\/\//i, "")).replace(/^\/([a-zA-Z]:)/, "$1");
+      }
+      const st = fs2.statSync(localPath);
+      if (st.isFile() && st.size > 0) {
+        return Math.round(st.size * 1.34);
+      }
+    } catch {
+    }
+  }
+  return FALLBACK_BASE64_BYTES;
+}
 function estimateRawChars(obj) {
   let chars = 0;
   if (typeof obj.content === "string") chars += obj.content.length;
@@ -17437,17 +17519,36 @@ function estimateRawChars(obj) {
   if (Array.isArray(obj.tool_calls)) {
     chars += JSON.stringify(obj.tool_calls).length;
   }
+  if (Array.isArray(obj.media) && obj.media.length > 0) {
+    chars += obj.media.length * 4500;
+  }
+  if (Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes("content") && chars >= 3500) {
+    chars *= 4;
+  }
   if (chars === 0) {
     chars = Math.min(4e3, JSON.stringify(obj).length);
   }
   return Math.max(20, chars);
 }
 function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalogEntry, hasCatalogDb = false) {
-  if (!fs2.existsSync(transcriptPath)) return null;
   let stat;
-  let raw = "";
   try {
     stat = fs2.statSync(transcriptPath);
+  } catch {
+    return null;
+  }
+  const pbPath = annDir ? path2.join(annDir, `${sessionId}.pbtxt`) : "";
+  const pbMeta = pbPath ? decodePbtxtMetaCached(pbPath) : { title: null, archived: false, exists: false };
+  const pbSig = pbMeta.exists ? `${pbMeta.archived ? 1 : 0}:${pbMeta.title || ""}` : "none";
+  const catSig = catalogEntry ? `${catalogEntry.projectId}|${catalogEntry.projectName}|${catalogEntry.ftsArchived ? 1 : 0}|${catalogEntry.title}` : hasCatalogDb ? "nocat" : "nodb";
+  const prefsSig = `${prefs.warnPct}:${prefs.criticalPct}:${JSON.stringify(prefs.modelLimitOverrides)}`;
+  const cacheStamp = `${Math.round(stat.mtimeMs)}:${stat.size}|${pbSig}|${catSig}|${prefsSig}`;
+  const hit = snapshotCache.get(transcriptPath);
+  if (hit && hit.stamp === cacheStamp) {
+    return hit.snap;
+  }
+  let raw = "";
+  try {
     raw = fs2.readFileSync(transcriptPath, "utf-8");
   } catch {
     return null;
@@ -17467,9 +17568,15 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
   let checkpointsCount = 0;
   let lastCheckpointAt = null;
   let lastCheckpointTokens = null;
+  let trailingCheckpoint = false;
   let baselineAfterCheckpoint = null;
+  let segCacheReadSum = 0;
+  let segPromptSum = 0;
+  let segMediaCount = 0;
+  let segMediaBytesEst = 0;
   const trendAll = [];
   let weightsSinceCheckpoint = [];
+  let pendingIntervening = [];
   let lastToolNameQueue = [];
   let hasInteractiveUser = false;
   let hasAgentDelegatedInput = false;
@@ -17500,6 +17607,7 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
       }
     }
     if (type === "USER_INPUT") {
+      trailingCheckpoint = false;
       if (source === "USER_EXPLICIT" || source === "") {
         hasInteractiveUser = true;
       } else if (source.includes("AGENT") || source.includes("SUBAGENT")) {
@@ -17513,14 +17621,23 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
         const cleaned = cleanFallbackTitle(content);
         if (cleaned) fallbackTitle = cleaned;
       }
-      weightsSinceCheckpoint.push({
+      const mediaArr = Array.isArray(obj.media) ? obj.media : [];
+      const mediaCount = mediaArr.length;
+      if (mediaCount > 0) {
+        segMediaCount += mediaCount;
+        for (const item of mediaArr) segMediaBytesEst += measureMediaItemBytes(item);
+      }
+      const w = {
         stepIndex,
         kind: "user",
-        label: "\u7528\u6237\u6D88\u606F",
-        weightChars: Math.max(40, content.length),
+        label: mediaCount > 0 ? `\u7528\u6237\u6D88\u606F (+${mediaCount}\u56FE)` : "\u7528\u6237\u6D88\u606F",
+        weightChars: Math.max(40, content.length + mediaCount * 4500),
         createdAt
-      });
+      };
+      weightsSinceCheckpoint.push(w);
+      pendingIntervening.push(w);
     } else if (type === "PLANNER_RESPONSE") {
+      trailingCheckpoint = false;
       plannerCalls += 1;
       const inTok = Math.max(0, Number(obj.input_tokens || 0));
       const cacheTok = Math.max(0, Number(obj.cache_read_tokens || 0));
@@ -17530,11 +17647,24 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
         lastModel = obj.model.trim();
       }
       if (promptCtx > 0) {
+        if (currentTokens > 0 && pendingIntervening.length > 0) {
+          const measuredNonAsstTok = Math.max(0, promptCtx - currentTokens - lastOutputTokens);
+          const rawInterSum = pendingIntervening.reduce((acc, item) => acc + item.weightChars, 0);
+          if (measuredNonAsstTok > 0 && rawInterSum > 0) {
+            const targetChars = measuredNonAsstTok * 4;
+            for (const item of pendingIntervening) {
+              item.weightChars = Math.max(40, Math.round(item.weightChars / rawInterSum * targetChars));
+            }
+          }
+        }
+        pendingIntervening = [];
         prevContextTokens = currentTokens;
         currentTokens = promptCtx;
         lastInputTokens = inTok;
         lastCacheReadTokens = cacheTok;
         lastOutputTokens = outTok;
+        segCacheReadSum += cacheTok;
+        segPromptSum += promptCtx;
         if (baselineAfterCheckpoint === null) {
           baselineAfterCheckpoint = promptCtx;
         }
@@ -17561,56 +17691,82 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
         createdAt
       });
     } else if (type === "CHECKPOINT") {
+      trailingCheckpoint = true;
       checkpointsCount += 1;
       turnsSinceCheckpoint = 0;
       lastCheckpointAt = createdAt;
       const cpTok = Math.max(0, Number(obj.input_tokens || 0)) + Math.max(0, Number(obj.cache_read_tokens || 0));
-      lastCheckpointTokens = cpTok > 0 ? cpTok : currentTokens;
+      const markerTokens = currentTokens > 0 ? Math.min(currentTokens, cpTok || currentTokens) : cpTok;
+      lastCheckpointTokens = markerTokens;
       baselineAfterCheckpoint = null;
+      segCacheReadSum = 0;
+      segPromptSum = 0;
+      segMediaCount = 0;
+      segMediaBytesEst = 0;
       weightsSinceCheckpoint = [];
+      pendingIntervening = [];
       lastToolNameQueue = [];
       trendAll.push({
         stepIndex,
-        tokens: lastCheckpointTokens || currentTokens,
+        tokens: markerTokens,
         isCheckpoint: true,
         createdAt
       });
     } else if (type === "GENERIC") {
       const toolLabel = lastToolNameQueue.shift() || summarizeGenericLabel(obj);
-      weightsSinceCheckpoint.push({
+      const mediaArr = Array.isArray(obj.media) ? obj.media : [];
+      const mediaCount = mediaArr.length;
+      if (mediaCount > 0) {
+        segMediaCount += mediaCount;
+        for (const item of mediaArr) segMediaBytesEst += measureMediaItemBytes(item);
+      }
+      const w = {
         stepIndex,
         kind: "tool",
-        label: toolLabel,
+        label: mediaCount > 0 ? `${toolLabel} (+${mediaCount}\u56FE)` : toolLabel,
         weightChars: estimateRawChars(obj),
         createdAt
-      });
+      };
+      weightsSinceCheckpoint.push(w);
+      pendingIntervening.push(w);
     } else if (type === "SYSTEM_MESSAGE") {
-      weightsSinceCheckpoint.push({
+      const w = {
         stepIndex,
         kind: "system",
         label: "\u7CFB\u7EDF / \u94A9\u5B50\u6CE8\u5165",
         weightChars: estimateRawChars(obj),
         createdAt
-      });
+      };
+      weightsSinceCheckpoint.push(w);
+      pendingIntervening.push(w);
     }
   }
-  if (plannerCalls === 0 && turns === 0) return null;
-  const limitInfo = resolveModelContextLimit(lastModel, prefs.modelLimitOverrides);
+  if (plannerCalls === 0 && turns === 0) {
+    snapshotCache.set(transcriptPath, { stamp: cacheStamp, snap: null });
+    return null;
+  }
+  const effectiveCurrentTokens = trailingCheckpoint ? Math.min(currentTokens, 36e3) : currentTokens;
+  const baseLimitInfo = resolveModelContextLimit(lastModel, prefs.modelLimitOverrides);
+  const limitInfo = calibrateObservedLimit(baseLimitInfo, effectiveCurrentTokens, checkpointsCount);
   const contextLimit = limitInfo.limit;
-  const ratio = contextLimit > 0 ? currentTokens / contextLimit : 0;
+  const ratio = contextLimit > 0 ? effectiveCurrentTokens / contextLimit : 0;
   const pct = Math.round(ratio * 1e3) / 10;
   const level = classifyLevel(pct, prefs);
-  const remainingTokens = Math.max(0, contextLimit - currentTokens);
-  const projectedNextTokens = currentTokens + lastOutputTokens;
-  const cacheHitRate = currentTokens > 0 ? Math.round(lastCacheReadTokens / currentTokens * 1e3) / 10 : 0;
-  const lastDeltaTokens = prevContextTokens > 0 ? currentTokens - prevContextTokens : 0;
+  const remainingTokens = Math.max(0, contextLimit - effectiveCurrentTokens);
+  const projectedNextTokens = trailingCheckpoint ? effectiveCurrentTokens : effectiveCurrentTokens + lastOutputTokens;
+  const lastCallCacheRate = effectiveCurrentTokens > 0 ? lastCacheReadTokens / effectiveCurrentTokens * 100 : 0;
+  const segCacheRate = segPromptSum > 0 ? segCacheReadSum / segPromptSum * 100 : 0;
+  const cacheHitRate = Math.round((lastCallCacheRate > 0 ? lastCallCacheRate : segCacheRate) * 10) / 10;
+  const lastDeltaTokens = !trailingCheckpoint && prevContextTokens > 0 ? effectiveCurrentTokens - prevContextTokens : 0;
   let avgTokensPerTurn = 0;
-  if (turnsSinceCheckpoint >= 2 && baselineAfterCheckpoint !== null && currentTokens > baselineAfterCheckpoint) {
-    avgTokensPerTurn = Math.round((currentTokens - baselineAfterCheckpoint) / Math.max(1, turnsSinceCheckpoint - 1));
-  } else if (lastDeltaTokens > 0) {
+  if (!trailingCheckpoint && turnsSinceCheckpoint >= 2 && baselineAfterCheckpoint !== null && effectiveCurrentTokens > baselineAfterCheckpoint) {
+    avgTokensPerTurn = Math.round(
+      (effectiveCurrentTokens - baselineAfterCheckpoint) / Math.max(1, turnsSinceCheckpoint - 1)
+    );
+  } else if (lastDeltaTokens > 0 && lastDeltaTokens < contextLimit * 0.25) {
     avgTokensPerTurn = lastDeltaTokens;
-  } else if (turns > 0 && currentTokens > 0) {
-    avgTokensPerTurn = Math.round(currentTokens / Math.max(1, turns));
+  } else if (turnsSinceCheckpoint > 0 && effectiveCurrentTokens > 0) {
+    avgTokensPerTurn = Math.round(effectiveCurrentTokens / Math.max(1, turnsSinceCheckpoint));
   }
   const estTurnsRemaining = avgTokensPerTurn > 200 ? Math.max(0, Math.floor(remainingTokens / avgTokensPerTurn)) : null;
   const rawByKind = { tool: 0, assistant: 0, user: 0, system: 0 };
@@ -17618,13 +17774,13 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
     rawByKind[w.kind] += w.weightChars;
   }
   const rawSum = rawByKind.tool + rawByKind.assistant + rawByKind.user + rawByKind.system;
-  const baseFloor = Math.min(currentTokens, Math.max(12e3, Math.round(currentTokens * 0.14)));
-  const variablePool = Math.max(0, currentTokens - baseFloor);
+  const measuredBase = baselineAfterCheckpoint !== null ? Math.min(effectiveCurrentTokens, Math.max(1e4, Math.min(48e3, Math.round(baselineAfterCheckpoint * 0.85)))) : Math.min(effectiveCurrentTokens, Math.max(12e3, Math.round(effectiveCurrentTokens * 0.14)));
+  const variablePool = Math.max(0, effectiveCurrentTokens - measuredBase);
   const scale = rawSum > 0 ? variablePool / rawSum : 0;
   const toolOutputs = Math.round(rawByKind.tool * scale);
   const assistantReplies = Math.round(rawByKind.assistant * scale);
   const userMessages = Math.round(rawByKind.user * scale);
-  const systemAndBase = Math.max(0, currentTokens - toolOutputs - assistantReplies - userMessages);
+  const systemAndBase = Math.max(0, effectiveCurrentTokens - toolOutputs - assistantReplies - userMessages);
   const composition = {
     toolOutputs,
     assistantReplies,
@@ -17633,7 +17789,7 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
   };
   const heavySteps = weightsSinceCheckpoint.filter((w) => w.kind === "tool" || w.kind === "user" || w.kind === "assistant").sort((a, b) => b.weightChars - a.weightChars).slice(0, 5).map((w) => {
     const estTokens = Math.max(50, Math.round(w.weightChars * scale));
-    const sharePct = currentTokens > 0 ? Math.round(estTokens / currentTokens * 1e3) / 10 : 0;
+    const sharePct = effectiveCurrentTokens > 0 ? Math.round(estTokens / effectiveCurrentTokens * 1e3) / 10 : 0;
     return {
       stepIndex: w.stepIndex,
       kind: w.kind,
@@ -17644,24 +17800,26 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
     };
   });
   const trend = downsampleTrend(trendAll, 30);
-  const pbMeta = annDir ? decodePbtxtMeta(path2.join(annDir, `${sessionId}.pbtxt`)) : { title: null, archived: false };
   const title = pbMeta.title || catalogEntry?.title || fallbackTitle || `\u4F1A\u8BDD ${sessionId.slice(0, 8)}`;
-  const isSubagent = !hasInteractiveUser && hasAgentDelegatedInput;
+  const isSubagent = turns === 0 && plannerCalls > 0 || !hasInteractiveUser && hasAgentDelegatedInput;
   const isSideChat = Boolean(
-    hasCatalogDb && !catalogEntry || firstStepIndex !== null && firstStepIndex > 0 && hasQuoteInput
+    !isSubagent && (hasCatalogDb && !catalogEntry || firstStepIndex !== null && firstStepIndex > 0 && hasQuoteInput)
   );
   const inferred = inferProjectAndWorkspace(sampleSignalText || raw.slice(0, 4e3), title);
   const projectId = catalogEntry?.projectId || "";
   const projectName = catalogEntry?.projectName || inferred.projectHint || "\u672A\u5F52\u5C5E\u9879\u76EE";
   const workspaceRoot = catalogEntry?.workspaceRoot || inferred.workspaceRoot;
-  const archived = Boolean(pbMeta.archived || catalogEntry?.ftsArchived || isCompactedTitle(title));
-  return {
+  const archived = Boolean(
+    (pbMeta.exists ? pbMeta.archived : Boolean(catalogEntry?.ftsArchived)) || isCompactedTitle(title)
+  );
+  const estUploadBytesPerStep = Math.round(effectiveCurrentTokens * 4.2 + segMediaBytesEst);
+  const snap = {
     sessionId,
     title,
     updatedAt: lastUpdatedAt,
     model: lastModel,
     modelLabel: formatModelName(lastModel),
-    currentTokens,
+    currentTokens: effectiveCurrentTokens,
     projectedNextTokens,
     lastInputTokens,
     lastCacheReadTokens,
@@ -17693,13 +17851,80 @@ function analyzeTranscriptFile(transcriptPath, sessionId, prefs, annDir, catalog
     projectId,
     projectName,
     projectHint: projectName,
-    workspaceRoot
+    workspaceRoot,
+    mediaCount: segMediaCount,
+    mediaBytesEst: segMediaBytesEst,
+    estUploadBytesPerStep
   };
+  if (snapshotCache.size > 240) {
+    const firstKey = snapshotCache.keys().next().value;
+    if (firstKey) snapshotCache.delete(firstKey);
+  }
+  snapshotCache.set(transcriptPath, { stamp: cacheStamp, snap });
+  return snap;
 }
 function downsampleTrend(points, maxPoints) {
   if (points.length <= maxPoints) return points;
-  const recent = points.slice(-maxPoints);
-  return recent;
+  const keepIdx = /* @__PURE__ */ new Set([0, points.length - 1]);
+  for (let i = 0; i < points.length; i++) {
+    if (points[i].isCheckpoint) {
+      keepIdx.add(i);
+      if (i + 1 < points.length) keepIdx.add(i + 1);
+    }
+  }
+  const remaining = Math.max(0, maxPoints - keepIdx.size);
+  if (remaining > 0) {
+    const step = (points.length - 1) / (remaining + 1);
+    for (let k = 1; k <= remaining; k++) {
+      keepIdx.add(Math.min(points.length - 1, Math.round(k * step)));
+    }
+  }
+  return Array.from(keepIdx).sort((a, b) => a - b).slice(-maxPoints).map((idx) => points[idx]);
+}
+function buildSingleSessionSnapshot(dataDir2, requestedSessionId, agyRoot) {
+  const root = agyRoot || getDefaultAgyRoot();
+  const brainDir = path2.join(root, "brain");
+  const annDir = path2.join(root, "annotations");
+  const prefs = loadPrefs(dataDir2);
+  if (!fs2.existsSync(brainDir)) return { active: null, prefs };
+  const catalog = loadConversationCatalog(root);
+  const hasCatalogDb = catalog.size > 0;
+  if (requestedSessionId) {
+    const tPath = path2.join(brainDir, requestedSessionId, ".system_generated", "logs", "transcript.jsonl");
+    const snap2 = analyzeTranscriptFile(
+      tPath,
+      requestedSessionId,
+      prefs,
+      annDir,
+      catalog.get(requestedSessionId),
+      hasCatalogDb
+    );
+    return { active: snap2, prefs };
+  }
+  let best = null;
+  for (const entry of fs2.readdirSync(brainDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const cat = catalog.get(entry.name);
+    if (cat?.isChildOrKilled) continue;
+    if (hasCatalogDb && !cat) continue;
+    const pbMeta = decodePbtxtMetaCached(path2.join(annDir, `${entry.name}.pbtxt`));
+    const prelimTitle = pbMeta.title || cat?.title || "";
+    if (isCompactedTitle(prelimTitle)) continue;
+    const prelimArchived = pbMeta.exists ? pbMeta.archived : Boolean(cat?.ftsArchived);
+    if (prelimArchived) continue;
+    const tPath = path2.join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
+    try {
+      const st = fs2.statSync(tPath);
+      if (st.size > 0 && (!best || st.mtimeMs > best.mtimeMs)) {
+        best = { sid: entry.name, tPath, mtimeMs: st.mtimeMs };
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (!best) return { active: null, prefs };
+  const snap = analyzeTranscriptFile(best.tPath, best.sid, prefs, annDir, catalog.get(best.sid), hasCatalogDb);
+  return { active: snap && !snap.isSubagent ? snap : null, prefs };
 }
 function buildContextPayload(dataDir2, requestedSessionId, agyRoot) {
   const root = agyRoot || getDefaultAgyRoot();
@@ -17723,10 +17948,10 @@ function buildContextPayload(dataDir2, requestedSessionId, agyRoot) {
     if (cat?.isChildOrKilled && entry.name !== requestedSessionId) continue;
     const tPath = path2.join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
     if (!fs2.existsSync(tPath)) continue;
-    const pbMeta = decodePbtxtMeta(path2.join(annDir, `${entry.name}.pbtxt`));
+    const pbMeta = decodePbtxtMetaCached(path2.join(annDir, `${entry.name}.pbtxt`));
     const prelimTitle = pbMeta.title || cat?.title || "";
     if (isCompactedTitle(prelimTitle)) continue;
-    const prelimArchived = Boolean(pbMeta.archived || cat?.ftsArchived);
+    const prelimArchived = pbMeta.exists ? pbMeta.archived : Boolean(cat?.ftsArchived);
     const prelimSideChat = hasCatalogDb && !cat;
     try {
       const st = fs2.statSync(tPath);
@@ -17807,7 +18032,6 @@ function buildContextPayload(dataDir2, requestedSessionId, agyRoot) {
 
 // shared/multi_compact.ts
 import fs3 from "node:fs";
-import os2 from "node:os";
 import path3 from "node:path";
 function unquoteArg(val) {
   if (val === void 0 || val === null) return "";
@@ -17903,16 +18127,19 @@ function extractSingleSession(sessionId, transcriptPath, annDir, modelOverrides,
       if (curTurn) {
         curTurn.endLine = lineNo;
         if (typeof obj.content === "string" && obj.content.trim()) {
-          curTurn.assistantConclusion = obj.content.trim();
+          const text = obj.content.trim();
+          if (!curTurn.assistantConclusion || text.length >= 40 || text.length >= curTurn.assistantConclusion.length * 0.4) {
+            curTurn.assistantConclusion = text;
+          }
         }
         if (Array.isArray(obj.tool_calls)) {
           for (const tcRaw of obj.tool_calls) {
             if (!tcRaw || typeof tcRaw !== "object") continue;
             const tc = tcRaw;
             const tName = String(tc.name || "").toLowerCase();
-            if (tName === "write_file" || tName === "edit_file" || tName === "write_to_file" || tName === "replace_file_content" || tName === "multi_replace_file_content") {
+            if (tName === "write_file" || tName === "edit_file" || tName === "multi_edit_file" || tName === "patch_file" || tName === "apply_patch" || tName === "write_to_file" || tName === "replace_file_content" || tName === "multi_replace_file_content") {
               const args = tc.args ?? {};
-              const p = unquoteArg(args.Path ?? args.TargetFile ?? args.path ?? args.filePath);
+              const p = unquoteArg(args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.filePath ?? args.file_path);
               if (p && !p.includes(".system_generated") && !p.includes("\\scratch\\")) {
                 globalFiles.add(p);
                 if (!curTurn.touchedFiles.includes(p)) {
@@ -17956,48 +18183,105 @@ function extractSingleSession(sessionId, transcriptPath, annDir, modelOverrides,
     allTouchedFiles: Array.from(globalFiles)
   };
 }
-async function queryMemoryAtlasSnapshot(projectName, workspaceRoot, customDbPath) {
-  const dbPath = customDbPath || path3.join(os2.homedir(), ".gemini", "antigravity", "plugin_data", "memory-atlas", "memory_atlas.db");
+function sliceHeadTail(text, budget) {
+  const flat = text.replace(/\r?\n+/g, " \u23CE ").trim();
+  if (flat.length <= budget) return flat;
+  const headLen = Math.floor(budget * 0.45);
+  const tailLen = Math.max(40, budget - headLen - 5);
+  return `${flat.slice(0, headLen)} [\u2026] ${flat.slice(-tailLen)}`;
+}
+async function queryMemoryAtlasSnapshot(projectNames, workspaceRoots, keywords, agyRoot, customDbPath) {
+  const dbPath = customDbPath || path3.join(agyRoot, "plugin_data", "memory-atlas", "memory_atlas.db");
   if (!fs3.existsSync(dbPath)) return [];
   const candidates = /* @__PURE__ */ new Set(["__global__"]);
-  if (projectName && projectName !== "\u901A\u7528\u4F1A\u8BDD" && projectName !== "\u672A\u5F52\u5C5E\u9879\u76EE") {
-    candidates.add(projectName);
+  for (const pn of projectNames) {
+    if (pn && pn !== "\u901A\u7528\u4F1A\u8BDD" && pn !== "\u672A\u5F52\u5C5E\u9879\u76EE") candidates.add(pn);
   }
-  const lowerProj = projectName.toLowerCase();
-  const lowerWs = (workspaceRoot || "").toLowerCase();
-  if (lowerProj === "antigravity" || lowerWs.includes("antigravity")) {
+  const combinedLower = [...projectNames, ...workspaceRoots.filter(Boolean)].join(" ").toLowerCase();
+  if (combinedLower.includes("antigravity")) {
     candidates.add("Antigravity");
     candidates.add("Antigravity \u5DE5\u5177\u94FE");
   }
-  if (workspaceRoot) {
-    const wsBase = path3.basename(path3.normalize(workspaceRoot)).trim();
+  for (const ws of workspaceRoots) {
+    if (!ws) continue;
+    const wsBase = path3.basename(path3.normalize(ws)).trim();
     if (wsBase && !/^[A-Za-z]:?$/.test(wsBase)) candidates.add(wsBase);
   }
   const projectList = Array.from(candidates);
-  const placeholders = projectList.map(() => "?").join(", ");
+  const prefixConds = projectList.map(() => `(project = ? OR project LIKE ?)`).join(" OR ");
+  const prefixArgs = [];
+  for (const p of projectList) {
+    prefixArgs.push(p, `${p}/%`);
+  }
   try {
     const sqlite = await import("node:sqlite");
     const db = new sqlite.DatabaseSync(dbPath, { open: true, readOnly: true });
     try {
-      const rows = db.prepare(
+      try {
+        db.exec("PRAGMA busy_timeout = 350;");
+      } catch {
+      }
+      const seen = /* @__PURE__ */ new Map();
+      const kwTokens = Array.from(
+        new Set(
+          keywords.join(" ").toLowerCase().match(/[a-z0-9_]{3,30}|[\u4e00-\u9fff]{2,6}/g) || []
+        )
+      ).slice(0, 10);
+      if (kwTokens.length > 0) {
+        const ftsExpr = kwTokens.map((t) => `"${t.replace(/"/g, "")}"`).join(" OR ");
+        try {
+          const ftsRows = db.prepare(
+            `SELECT e.id, e.name, e.entity_type, e.project, e.status, e.summary
+               FROM memory_fts f
+               JOIN entities e ON e.id = f.entity_id
+               WHERE memory_fts MATCH ?
+                 AND e.status != 'archived'
+                 AND e.entity_type != 'rule'
+                 AND (${prefixConds})
+               LIMIT 10`
+          ).all(ftsExpr, ...prefixArgs);
+          for (const r of ftsRows) {
+            const id = String(r.id || "");
+            if (id && !seen.has(id)) {
+              seen.set(id, {
+                id,
+                name: String(r.name || ""),
+                entityType: String(r.entity_type || "concept"),
+                project: String(r.project || "__global__"),
+                status: String(r.status || "active"),
+                summary: String(r.summary || "")
+              });
+            }
+          }
+        } catch {
+        }
+      }
+      const topRows = db.prepare(
         `SELECT id, name, entity_type, project, status, summary
            FROM entities
            WHERE status != 'archived'
              AND entity_type != 'rule'
-             AND project IN (${placeholders})
+             AND (${prefixConds})
            ORDER BY CASE WHEN project = '__global__' THEN 1 ELSE 0 END,
                     CASE WHEN status = 'pinned' THEN 0 ELSE 1 END,
                     importance DESC, updated_at DESC
            LIMIT 18`
-      ).all(...projectList);
-      return rows.map((r) => ({
-        id: String(r.id || ""),
-        name: String(r.name || ""),
-        entityType: String(r.entity_type || "concept"),
-        project: String(r.project || "__global__"),
-        status: String(r.status || "active"),
-        summary: String(r.summary || "")
-      }));
+      ).all(...prefixArgs);
+      for (const r of topRows) {
+        const id = String(r.id || "");
+        if (id && !seen.has(id)) {
+          seen.set(id, {
+            id,
+            name: String(r.name || ""),
+            entityType: String(r.entity_type || "concept"),
+            project: String(r.project || "__global__"),
+            status: String(r.status || "active"),
+            summary: String(r.summary || "")
+          });
+        }
+        if (seen.size >= 22) break;
+      }
+      return Array.from(seen.values());
     } finally {
       db.close();
     }
@@ -18047,13 +18331,34 @@ async function prepareMultiCompactBundle(opts) {
   );
   const syncAtlas = opts.syncMemoryAtlas !== false;
   const archiveSources = opts.archiveSources !== false;
-  const atlasNodes = syncAtlas ? await queryMemoryAtlasSnapshot(inferredProject, targetWorkspace, opts.memoryAtlasDbPath) : [];
-  const totalSourceTokens = extracted.reduce((acc, s) => acc + s.currentTokens, 0);
-  const totalTurns = extracted.reduce((acc, s) => acc + Math.max(1, s.turns.length), 0);
-  const perTurnReplyBudget = Math.max(180, Math.min(700, Math.floor(14e3 / totalTurns)));
   const allModifiedFiles = Array.from(
     new Set(extracted.flatMap((s) => s.allTouchedFiles))
   );
+  const atlasKeywords = [
+    suggestedTopic,
+    ...extracted.map((s) => s.title),
+    ...allModifiedFiles.slice(0, 15).map((f) => path3.basename(f, path3.extname(f)))
+  ];
+  const atlasNodes = syncAtlas ? await queryMemoryAtlasSnapshot(
+    Array.from(/* @__PURE__ */ new Set([inferredProject, ...extracted.map((s) => s.projectName)])),
+    extracted.map((s) => s.workspaceRoot),
+    atlasKeywords,
+    root,
+    opts.memoryAtlasDbPath
+  ) : [];
+  const totalSourceTokens = extracted.reduce((acc, s) => acc + s.currentTokens, 0);
+  const selectedPerSession = extracted.map((sess) => {
+    if (sess.turns.length <= 14) return sess.turns;
+    const kept = sess.turns.filter(
+      (t, i) => i < 3 || t.touchedFiles.length > 0 || i >= sess.turns.length - 7
+    );
+    return kept.length <= 26 ? kept : [...kept.slice(0, 3), ...kept.slice(-23)];
+  });
+  const totalSelectedTurns = Math.max(
+    1,
+    selectedPerSession.reduce((acc, arr) => acc + arr.length, 0)
+  );
+  const baseReplyBudget = Math.max(240, Math.min(900, Math.floor(16500 / totalSelectedTurns)));
   const md = [];
   md.push(`# \u591A\u4F1A\u8BDD\u5408\u6D41\u9884\u7B5B\u4E0E\u661F\u56FE\u5BF9\u8D26\u5305\uFF1A${suggestedTopic}`);
   md.push("");
@@ -18071,6 +18376,9 @@ async function prepareMultiCompactBundle(opts) {
     )}\``
   );
   md.push("");
+  const hasFilesSec = allModifiedFiles.length > 0;
+  const timelineSecNum = hasFilesSec ? 4 : 3;
+  const indexSecNum = timelineSecNum + 1;
   md.push("## 2. \u8BB0\u5FC6\u661F\u56FE\uFF08Memory Atlas\uFF09\u73B0\u6709\u540C\u9879\u76EE\u8282\u70B9\u5BF9\u8D26\u5355");
   if (!syncAtlas) {
     md.push("- \u7528\u6237\u5DF2\u5173\u95ED\u672C\u6B21\u661F\u56FE\u663E\u5F0F\u5BF9\u8D26\uFF08\u4EA4\u63A5 `.md` \u843D\u76D8\u4ECD\u7531 `PostToolUse` \u94A9\u5B50\u81EA\u52A8\u540C\u6E90\u53BB\u91CD\uFF09\u3002");
@@ -18078,33 +18386,45 @@ async function prepareMultiCompactBundle(opts) {
     md.push(`- \u5F53\u524D\u9879\u76EE\u300C${inferredProject}\u300D\u6682\u65E0\u5DF2\u5B58\u6D3B\u8DC3\u8282\u70B9\uFF0C\u53EF\u5C06\u672C\u6B21\u5408\u6D41\u7684\u6838\u5FC3\u5B9A\u8BBA\u901A\u8FC7 \`memory_remember(mergeSimilar: true)\` \u76F4\u63A5\u5165\u5E93\u3002`);
   } else {
     md.push(
-      '> \u5408\u6D41\u94C1\u5F8B\uFF1A\u8BF7\u5BF9\u7167\u4E0B\u65B9\u661F\u56FE\u5DF2\u6709\u8282\u70B9\u4E0E\u7B2C 3 \u8282\u6309\u65F6\u95F4\u6392\u5E8F\u7684\u5BF9\u8BDD\u6F14\u8FDB\u3002\u82E5\u8F83\u665A\u7684\u4F1A\u8BDD**\u63A8\u7FFB\u3001\u4FEE\u6539\u6216\u5347\u7EA7**\u4E86\u4E0B\u65B9\u67D0\u6761\u65E7\u7ED3\u8BBA\uFF0C\u8C03\u7528 `memory_remember` \u65F6**\u5FC5\u987B\u5C06\u65E7\u8282\u70B9\u7684\u7CBE\u786E\u540D\u79F0\u586B\u5165 `supersedes: ["\u65E7\u8282\u70B9\u540D\u79F0"]` \u5E76\u5F00\u542F `mergeSimilar: true`**\uFF0C\u786E\u4FDD\u65E7\u7ED3\u8BBA\u81EA\u52A8\u5F52\u6863\u4E0D\u7559\u51B2\u7A81\uFF01'
+      `> \u5408\u6D41\u94C1\u5F8B\uFF1A\u8BF7\u5BF9\u7167\u4E0B\u65B9\u661F\u56FE\u5DF2\u6709\u8282\u70B9\u4E0E\u7B2C ${timelineSecNum} \u8282\u6309\u65F6\u95F4\u6392\u5E8F\u7684\u5BF9\u8BDD\u6F14\u8FDB\u3002\u82E5\u8F83\u665A\u7684\u4F1A\u8BDD**\u63A8\u7FFB\u3001\u4FEE\u6539\u6216\u5347\u7EA7**\u4E86\u4E0B\u65B9\u67D0\u6761\u65E7\u7ED3\u8BBA\uFF0C\u8C03\u7528 \`memory_remember\` \u65F6**\u5FC5\u987B\u5C06\u65E7\u8282\u70B9\u7684\u7CBE\u786E\u540D\u79F0\u586B\u5165 \`supersedes: ["\u65E7\u8282\u70B9\u540D\u79F0"]\` \u5E76\u5F00\u542F \`mergeSimilar: true\`**\uFF0C\u786E\u4FDD\u65E7\u7ED3\u8BBA\u81EA\u52A8\u5F52\u6863\u4E0D\u7559\u51B2\u7A81\uFF01`
     );
     for (const n of atlasNodes) {
-      md.push(`- **[${n.entityType} | ${n.status}] \`${n.name}\`**\uFF1A${n.summary.slice(0, 140)}`);
+      md.push(`- **[${n.entityType} | ${n.status} | ${n.project}] \`${n.name}\`**\uFF1A${n.summary.slice(0, 140)}`);
     }
   }
   md.push("");
-  if (allModifiedFiles.length > 0) {
+  if (hasFilesSec) {
     md.push("## 3. \u8DE8\u4F1A\u8BDD\u6D89\u53CA\u4FEE\u6539/\u521B\u5EFA\u7684\u5173\u952E\u6587\u4EF6\u6C47\u603B");
     for (const f of allModifiedFiles.slice(0, 30)) {
       md.push(`- \`${f}\``);
     }
     md.push("");
   }
-  md.push("## 4. \u6E90\u4F1A\u8BDD\u6309\u65F6\u95F4\u8F74\u6F14\u8FDB\u63D0\u7EAF\uFF08\u4E25\u683C\u6309\u65E7 \u2192 \u65B0\u6392\u5E8F\uFF0C\u51B2\u7A81\u65F6\u4EE5\u6700\u65B0\u5E8F\u53F7\u4E3A\u51C6\uFF01\uFF09");
+  md.push(`## ${timelineSecNum}. \u6E90\u4F1A\u8BDD\u6309\u65F6\u95F4\u8F74\u6F14\u8FDB\u63D0\u7EAF\uFF08\u4E25\u683C\u6309\u65E7 \u2192 \u65B0\u6392\u5E8F\uFF0C\u51B2\u7A81\u65F6\u4EE5\u6700\u65B0\u5E8F\u53F7\u4E3A\u51C6\uFF01\uFF09`);
   md.push("");
   extracted.forEach((sess, idx) => {
+    const isLatestSess = idx === extracted.length - 1;
     md.push(
       `### [\u6E90\u4F1A\u8BDD #${idx + 1}/${extracted.length}] ${sess.title}\uFF08ID: \`${sess.sessionId}\` | \u6700\u540E\u6D3B\u8DC3: \`${sess.updatedAt}\` | \u5CF0\u503C: ~${fmtCompactTokens(sess.currentTokens)}\uFF09`
     );
     md.push(`- **\u539F\u59CB\u65E5\u5FD7\u8DEF\u5F84**\uFF1A\`${sess.transcriptPath.replace(/\\/g, "/")}\``);
-    const selectedTurns = sess.turns.length <= 14 ? sess.turns : sess.turns.filter(
-      (t, i) => i < 3 || t.touchedFiles.length > 0 || i >= sess.turns.length - 7
-    );
-    for (const t of selectedTurns) {
-      const uShort = t.userText.slice(0, 220);
-      const aClean = t.assistantConclusion.replace(/\r?\n+/g, " \u23CE ").slice(0, perTurnReplyBudget);
+    const selectedTurns = selectedPerSession[idx];
+    let prevTurnNum = 0;
+    let prevEndLine = 0;
+    for (let ti = 0; ti < selectedTurns.length; ti++) {
+      const t = selectedTurns[ti];
+      if (prevTurnNum > 0 && t.turnNum > prevTurnNum + 1) {
+        const omitted = t.turnNum - prevTurnNum - 1;
+        md.push(
+          `- *[\u2026 \u5DF2\u7701\u7565\u4E2D\u95F4 ${omitted} \u8F6E\uFF08Turn ${prevTurnNum + 1}\u2013${t.turnNum - 1}\uFF0CL${prevEndLine + 1}\u2013L${Math.max(prevEndLine + 1, t.startLine - 1)}\uFF09\uFF0C\u5982\u9700\u7EC6\u8282\u8BF7\u6309\u884C\u53F7\u56DE\u67E5\u539F\u59CB\u65E5\u5FD7]*`
+        );
+      }
+      prevTurnNum = t.turnNum;
+      prevEndLine = t.endLine;
+      const isRecentTurn = isLatestSess && ti >= selectedTurns.length - 3;
+      const turnBudget = isRecentTurn ? Math.min(1200, Math.round(baseReplyBudget * 1.5)) : baseReplyBudget;
+      const uShort = t.userText.slice(0, 240);
+      const aClean = sliceHeadTail(t.assistantConclusion, turnBudget);
       const fNote = t.touchedFiles.length > 0 ? ` | \u6539\u52A8: ${t.touchedFiles.map((f) => path3.basename(f)).join(", ")}` : "";
       md.push(
         `- **Turn ${t.turnNum} (\`L${t.startLine}-L${t.endLine}\`, ${t.createdAt})**${fNote}`
@@ -18116,7 +18436,7 @@ async function prepareMultiCompactBundle(opts) {
     }
     md.push("");
   });
-  md.push("## 5. \u591A\u6E90\u539F\u59CB\u65E5\u5FD7\u56DE\u67E5\u7D22\u5F15\u8868\uFF08\u8BF7\u539F\u6837\u6216\u7CBE\u70BC\u9644\u5165\u6700\u7EC8\u4EA4\u63A5 `.md` \u7B2C 6 \u8282\u672B\u5C3E\uFF09");
+  md.push(`## ${indexSecNum}. \u591A\u6E90\u539F\u59CB\u65E5\u5FD7\u56DE\u67E5\u7D22\u5F15\u8868\uFF08\u8BF7\u539F\u6837\u6216\u7CBE\u70BC\u9644\u5165\u6700\u7EC8\u4EA4\u63A5 \`.md\` \u7B2C 6 \u8282\u672B\u5C3E\uFF09`);
   md.push("| \u987A\u4F4D | \u6E90\u4F1A\u8BDD\u6807\u9898 | \u4F1A\u8BDD ID | \u6700\u540E\u66F4\u65B0\u65F6\u95F4 | \u8F6E\u6570 | \u539F\u59CB\u65E5\u5FD7\u8DEF\u5F84 (`transcript.jsonl`) |");
   md.push("| :--- | :--- | :--- | :--- | :--- | :--- |");
   extracted.forEach((sess, idx) => {
@@ -18285,11 +18605,12 @@ var TOOLS = [
   },
   {
     name: "app_get_context",
-    description: "App-only: poll live context window snapshot and recent sessions list.",
+    description: "App-only: poll live context window snapshot and recent sessions list (supports activeOnly fast poll).",
     inputSchema: {
       type: "object",
       properties: {
-        sessionId: { type: "string" }
+        sessionId: { type: "string" },
+        activeOnly: { type: "boolean" }
       }
     },
     _meta: { ui: { visibility: ["app"] } }
@@ -18377,6 +18698,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const args = request.params.arguments ?? {};
   const reqSessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : void 0;
   if (name === "open_context_ring" || name === "app_get_context") {
+    const activeOnly = name === "app_get_context" && args.activeOnly === true;
+    if (activeOnly) {
+      const single = buildSingleSessionSnapshot(dataDir, reqSessionId);
+      const fastPayload = {
+        generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        active: single.active,
+        prefs: single.prefs,
+        activeOnly: true,
+        canServerLaunch: getLsCredentials().ok
+      };
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: fastPayload
+      };
+    }
     const payload = {
       ...buildContextPayload(dataDir, reqSessionId),
       canServerLaunch: getLsCredentials().ok
@@ -18387,8 +18723,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     };
   }
   if (name === "context_status") {
+    const single = buildSingleSessionSnapshot(dataDir, reqSessionId);
     const payload = {
-      ...buildContextPayload(dataDir, reqSessionId),
+      generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      active: single.active,
+      sessions: [],
+      prefs: single.prefs,
       canServerLaunch: getLsCredentials().ok
     };
     return {
