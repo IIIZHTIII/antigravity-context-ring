@@ -1,5 +1,8 @@
 # Context Ring · 上下文圆环
 
+> [!IMPORTANT]
+> **仓库已合并升级至统一套件 [`IIIZHTIII/antigravity-orbit`](https://github.com/IIIZHTIII/antigravity-orbit)**（含 `memory-atlas`、`context-ring`、`usage-pulse`、`codex-bridge` 及本地 ONNX / Codex 共库伴侣，支持单插件按需选装与全家桶安装）。本独立仓库已归档为只读留存历史版本，后续更新请前往新主库！
+
 > [English README](README.en.md) · 面向 **Google Antigravity** 的零依赖免编译原生插件（含完整 TypeScript / React 开源源码）
 
 仿 DeepSeek Harness 风格的极简上下文水位圆环侧边栏 + **0-Token 过线自动提醒钩子**，实时解析 Antigravity 对话真实 Token 占用与模型硬上限占比，在长对话变钝前精准提醒压缩或交棒。

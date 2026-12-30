@@ -1,5 +1,8 @@
 # Context Ring
 
+> [!IMPORTANT]
+> **This repository has moved into the unified monorepo [`IIIZHTIII/antigravity-orbit`](https://github.com/IIIZHTIII/antigravity-orbit)** (hosting `memory-atlas`, `context-ring`, `usage-pulse`, `codex-bridge`, plus local ONNX & Codex shared-memory companions, with selective single-plugin install). This standalone repo is archived read-only to preserve existing links.
+
 > [简体中文 README](README.md) · Zero-dependency native plugin for **Google Antigravity** (prebuilt bundles + full TypeScript / React source)
 
 A minimalist DeepSeek-Harness-inspired context-window gauge side panel paired with a **0-token threshold reminder hook** for Google Antigravity. Track real conversation token usage, hard model limits, breakdown, and growth curve before context degradation hits.
